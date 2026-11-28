@@ -1527,7 +1527,7 @@ if(!defined('FM_ICONS_BOOTED')){
        boot is only for an install that was stripped of them */
     try{if($_SERVER['REQUEST_METHOD']==='GET'&&basename((string)($_SERVER['SCRIPT_NAME']??''))==='index.php'&&function_exists('fm_icons_builtin_count')&&fm_icons_builtin_count()===0)fm_icons_boot();}catch(Throwable $e){}
 }
-if(!defined('FM_PRODUCT_RELEASE'))  define('FM_PRODUCT_RELEASE','R124');
+if(!defined('FM_PRODUCT_RELEASE'))  define('FM_PRODUCT_RELEASE','R126');
 if(!defined('FM_PRODUCT_DATE'))     define('FM_PRODUCT_DATE','2019');
 if(!defined('FM_PRODUCT_SYSTEM'))   define('FM_PRODUCT_SYSTEM','Linux');
 if(!defined('FM_UPDATE_PAUSED'))    define('FM_UPDATE_PAUSED', false); // paused=false on purpose: automatic update checks are ON out of the box, exactly as the box in the panel shows when it is ticked. Set to true only to ship a site with the check already paused
@@ -49523,7 +49523,115 @@ input.inp,select.inp{height:32px}
   :root .ft td,:root .ft th{padding:10px 6px}
   :root .ft .nm .nt{max-width:calc(100% - 52px)!important}
   :root .ft .nm .eb{margin-left:6px;font-size:9px}
-}</style>
+}
+/* ══ R125 · the phone pass: the console and the listing ═════════════════════
+   Every rule here answers something measured on a 390-wide screen, not
+   guessed: the console toolbar and the status bar ran past the right edge
+   with no way to reach the end of them, the menu strip had no scrolling at
+   all so its last word ("Help") was half off-screen, and the "web console ·
+   not an SSH client" note was pushed out entirely. Typing a long command on
+   a phone also wrapped mid-word, because a textarea breaks at spaces first. */
+@media(max-width:960px){
+  /* the console's three strips scroll sideways inside themselves - a finger
+     can reach every tile and every status figure */
+  :root .term-toolbar,:root .term-footer,:root .term-statusbar{
+    overflow-x:auto!important;overflow-y:hidden!important;
+    -webkit-overflow-scrolling:touch;scrollbar-width:none;
+    flex-wrap:nowrap!important}
+  :root .term-toolbar::-webkit-scrollbar,
+  :root .term-footer::-webkit-scrollbar,
+  :root .term-statusbar::-webkit-scrollbar{display:none}
+  :root .term-menubar{overflow-x:auto!important;overflow-y:hidden!important;
+    -webkit-overflow-scrolling:touch;scrollbar-width:none;flex-wrap:nowrap!important}
+  :root .term-menubar::-webkit-scrollbar{display:none}
+  :root .term-menu-item{flex:0 0 auto}
+  /* the note is the first thing a narrow screen gives up: the menu words fit */
+  :root .term-menu-brand{display:none!important}
+  /* a long command on a phone breaks anywhere: an address has no spaces in it,
+     and breaking only at spaces left the tail of the line outside the box */
+  :root .term-paint{word-break:break-all!important;overflow-wrap:anywhere!important}
+  :root .term-live .term-inp{word-break:break-all!important;overflow-wrap:anywhere!important}
+  /* the listing's row buttons are finger-sized, not 30px */
+  /* 44px is the size a finger is specified for; the row grows to fit it.
+     The selectors carry the id because the manager's own mobile block above
+     sets the same three sizes with !important, and this pass must win. */
+  #lvw .ft td .acts{gap:7px!important;flex-wrap:wrap!important;justify-content:flex-end!important}
+  html body :root #lvw .ft td .acts .btn,
+  #lvw .ft td .acts .btn{width:44px!important;height:44px!important;min-width:44px!important;
+    min-height:44px!important;padding:0!important}
+  #lvw .ft td .acts .btn svg{width:18px;height:18px}
+  #lvw .ft td .acts .btn .bl{display:none}
+  /* a toast covers the bottom of the screen on a phone, which is where a
+     directory listing ends and where the console's command line lives: it
+     still comes up, it just stops short of the last row and closes itself */
+  :root #fmNotifyStack{bottom:calc(10px + env(safe-area-inset-bottom));z-index:99990}
+  :root #fmNotifyStack>.fm-note,:root #fmNotifyStack>.fm-notify{max-height:34vh;overflow:auto}
+}
+@media(max-width:640px){
+  /* the file info / preview windows fill the screen instead of floating as a
+     small card in the middle of it */
+  :root #fileInfoOv>.mod,:root #prevOv>.mod,:root #hashOv>.mod,:root #permOv>.mod,
+  :root #ownerOv>.mod,:root #usersOv>.mod,:root #sessOv>.mod{
+    width:calc(100vw - 12px)!important;max-width:calc(100vw - 12px)!important;
+    max-height:calc(100dvh - 90px)!important}
+  :root .mod-body{max-height:calc(100dvh - 190px)!important}
+  /* every field in a window is 16px: below that a phone zooms the page when
+     the field takes focus, and the window is then half off-screen */
+  :root .mod input[type=text],:root .mod input[type=password],:root .mod input[type=number],
+  :root .mod input[type=search],:root .mod input:not([type]),:root .mod textarea,:root .mod select{
+    font-size:16px!important;min-height:42px}
+  /* the window's own action row wraps instead of pushing its last button out */
+  :root .mod-foot{flex-wrap:wrap!important;gap:8px!important}
+  :root .mod-foot .btn{flex:1 1 auto;min-height:40px}
+}
+/* ══ R126 · two more phone measurements ═════════════════════════════════════
+   The editor's text box was a fixed 520px tall, which on a phone put the Save
+   button 54px below the bottom of the screen - the card had to be scrolled to
+   reach the only button that matters. And the music strip sits over the end of
+   the listing, so the last row of files could not be tapped. */
+@media(max-width:960px){
+  :root .ed-card{display:flex!important;flex-direction:column!important;
+    max-height:calc(100dvh - 58px)!important;min-height:0!important}
+  :root .ed-wrap{flex:1 1 auto!important;min-height:0!important;overflow:auto!important}
+  :root .ed-wrap textarea.code{height:auto!important;min-height:220px!important;max-height:none!important}
+  /* the header stays ONE row on a phone: the file name shrinks with an
+     ellipsis and the two buttons keep a whole target. Wrapping it was tried
+     and measured - the head collapsed to 7px and the tools printed over it. */
+  #editorCard .ed-head{flex-wrap:nowrap!important;min-height:52px!important;height:auto!important;
+    padding-bottom:2px!important;overflow:hidden!important}
+  #editorCard .ed-document-tab{flex:1 1 auto!important;min-width:0!important;overflow:hidden!important}
+  #editorCard .ed-fname,#editorCard .ed-file-name,#editorCard .ed-file-subline{
+    white-space:nowrap!important;overflow:hidden!important;text-overflow:ellipsis!important;
+    display:block!important;max-width:100%!important}
+  #editorCard .ed-meta-wrap{display:none!important}
+  #editorCard .ed-head-actions{flex:0 0 auto!important;gap:6px!important;padding:0 8px!important}
+  #editorCard .ed-head-actions .btn{min-height:38px!important;padding:0 10px!important;font-size:13px!important}
+  /* the tools become a stack of rows that each scroll sideways: nothing is
+     squeezed, nothing overlaps, and the text keeps the rest of the screen */
+  :root .ed-tools{display:flex!important;flex-direction:column!important;align-items:stretch!important;
+    gap:6px!important;max-height:34vh;overflow-y:auto!important}
+  :root .ed-tools-group{flex-wrap:nowrap!important;overflow-x:auto!important;scrollbar-width:none;min-width:0!important}
+  :root .ed-tools-group::-webkit-scrollbar{display:none}
+  :root .ed-tools-group>*{flex:0 0 auto}
+  :root .ed-search-field{flex:1 1 auto!important;min-width:120px!important;max-width:none!important;height:38px!important}
+  :root .ed-search-field input{font-size:16px!important}
+  :root .ed-tool-btn{min-width:38px!important;min-height:38px!important}
+  :root .ed-search-field input{font-size:16px!important;min-height:40px!important}
+  :root .ed-tools{overflow-x:auto!important;flex-wrap:nowrap!important;scrollbar-width:none}
+  :root .ed-tools::-webkit-scrollbar{display:none}
+  :root .ed-hint{display:none!important}
+  :root .ed-status{display:none!important}
+  /* the buttons live at the bottom of the window, not at the bottom of the file */
+  :root .ed-foot{position:sticky!important;bottom:0!important;z-index:6;
+    background:var(--raised);border-top:1px solid var(--border);
+    flex-wrap:nowrap!important;gap:8px!important;padding:8px 10px!important}
+  :root .ed-footer-actions{display:flex!important;gap:8px!important;width:100%!important}
+  :root .ed-footer-actions .btn{flex:1 1 0!important;min-height:44px!important;
+    justify-content:center!important;font-size:14px!important}
+  /* the last row of the listing clears the player and the status bar */
+  :root #lvw{padding-bottom:76px}
+}
+</style>
 </head>
 <body class="<?=$terminalStandalone?'term-standalone':''?>">
 <div class="shell">
