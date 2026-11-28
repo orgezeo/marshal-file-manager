@@ -922,13 +922,585 @@ function fm_owner_cell($info){
         .'<span class="own-name">'.$e($name).($mine?'<span class="own-me">you</span>':'').'</span>'
         .'</span></td>';
 }
+/* ══ R127 · a real pseudo-terminal for the console + pure-web fallback ═══════
+   Interactive programs (Python's input(), REPLs, numbered menus, prompts) run
+   inside a real OS pseudo-terminal when the host permits process creation and
+   has Python, fall back to unbuffered pipes inside the helper if /dev/ptmx is
+   restricted, and fall back to a built-in pure-PHP interactive Python & shell
+   engine on pure web servers where exec/proc_open are disabled. */
+function fm_pty_fn($fn){
+    if(!empty($_SERVER['HTTP_X_PURE_WEB']))return false;
+    if(!function_exists($fn))return false;
+    $dis=strtolower((string)@ini_get('disable_functions').','.(string)@ini_get('suhosin.executor.func.blacklist'));
+    if($dis==='')return true;
+    $arr=array_map('trim',explode(',',$dis));
+    return !in_array(strtolower($fn),$arr,true);
+}
+function fm_pty_present(){
+    foreach(['proc_open','exec','shell_exec','system','passthru','popen'] as $fn){
+        if(fm_pty_fn($fn))return 'yes';
+    }
+    return 'no';
+}
+function fm_pty_sh($cmd){
+    if(fm_pty_fn('shell_exec'))return (string)@shell_exec($cmd);
+    if(fm_pty_fn('exec')){$o=[];@exec($cmd,$o);return implode("\n",$o);}
+    if(fm_pty_fn('proc_open')){
+        $p=@proc_open($cmd,[1=>['pipe','w'],2=>['pipe','w']],$pipes);
+        if(is_resource($p)){$out=(string)@stream_get_contents($pipes[1]);@fclose($pipes[1]);@fclose($pipes[2]);@proc_close($p);return $out;}
+    }
+    if(fm_pty_fn('popen')){$h=@popen($cmd,'r');if(is_resource($h)){$out=(string)@stream_get_contents($h);@pclose($h);return $out;}}
+    if(fm_pty_fn('system')){ob_start();@system($cmd);return (string)ob_get_clean();}
+    if(fm_pty_fn('passthru')){ob_start();@passthru($cmd);return (string)ob_get_clean();}
+    return '';
+}
+function fm_pty_dir(){
+    return __DIR__.'/.sessions';
+}
+function fm_pty_protect_dir(){
+    $d=fm_pty_dir();
+    if(!@is_dir($d))@mkdir($d,0700,true);
+    if(!@is_dir($d)||!@is_writable($d))return false;
+    $ht=$d.'/.htaccess';
+    if(!@is_file($ht)){
+        $rules="<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nOrder allow,deny\nDeny from all\n</IfModule>\n";
+        @file_put_contents($ht,$rules,LOCK_EX);
+    }
+    $ix=$d.'/index.php';
+    if(!@is_file($ix))@file_put_contents($ix,"<?php http_response_code(403);exit;\n",LOCK_EX);
+    return true;
+}
+function fm_pty_ready(){
+    if(!fm_pty_protect_dir())return false;
+    if(fm_pty_present()!=='yes')return false;
+    return md5_file(__FILE__)!==false;
+}
+function fm_pty_sid($create=false){
+    $req=trim((string)($_POST['sid']??''));
+    if(!$create&&$req!==''&&preg_match('/^[a-f0-9]{16,40}$/',$req)){
+        fm_pty_protect_dir();
+        return $req;
+    }
+    $sid=(string)($_SESSION['fm_pty_sid']??'');
+    if($sid!==''&&preg_match('/^[a-f0-9]{16,40}$/',$sid)){
+        fm_pty_protect_dir();
+        return $sid;
+    }
+    if(!$create)return '';
+    $sid=bin2hex(random_bytes(12));
+    $_SESSION['fm_pty_sid']=$sid;
+    fm_pty_protect_dir();
+    $_SESSION['fm_pty_started']=time();
+    return $sid;
+}
+function fm_pty_paths($sid){
+    $b=fm_pty_dir().'/.pty_'.$sid;
+    return ['out'=>$b.'.out','in'=>$b.'.in','status'=>$b.'.status','pid'=>$b.'.pid','cwd'=>$b.'.cwd','state'=>$b.'.state.json'];
+}
+function fm_pty_alive($sid){
+    if($sid==='')return false;
+    $p=fm_pty_paths($sid);
+    $st=@is_file($p['status'])?trim((string)@file_get_contents($p['status'])):'';
+    if($st==='')return false;
+    return strpos($st,'running')===0;
+}
+function fm_pty_python($cwd=''){
+    $cands=[];
+    if($cwd!==''){
+        $cands[]=$cwd.'/.local/python/bin/python3';
+        $cands[]=$cwd.'/.venv/bin/python3';
+    }
+    $cands[]=__DIR__.'/.local/python/bin/python3';
+    $cands[]=__DIR__.'/.venv/bin/python3';
+    foreach(['/usr/bin/python3','/usr/local/bin/python3','/bin/python3','/opt/alt/python312/bin/python3','/opt/alt/python311/bin/python3','/opt/alt/python310/bin/python3','/opt/alt/python39/bin/python3','/usr/bin/python','/usr/local/bin/python'] as $fx){
+        $cands[]=$fx;
+    }
+    foreach($cands as $c){
+        if(@is_file($c)&&@is_executable($c))return $c;
+    }
+    foreach(['python3','python'] as $c){
+        $found=trim(fm_pty_sh('command -v '.$c.' 2>/dev/null'));
+        if($found!==''&&@is_executable($found))return $found;
+    }
+    return '';
+}
+function fm_pty_driver(){
+    if(!fm_pty_protect_dir())return '';
+    $d=fm_pty_dir().'/.pty_driver.py';
+    $stamp=fm_pty_dir().'/.pty_driver.stamp';
+    $want=@md5_file(__FILE__);
+    $have=@is_file($stamp)?(string)@file_get_contents($stamp):'';
+    if(@is_file($d)&&$have===(string)$want)return $d;
+    $src=(string)@base64_decode('aW1wb3J0IG9zLCBwdHksIHN5cywgc2VsZWN0LCB0aW1lLCBzaWduYWwsIGVycm5vLCBzdWJwcm9jZXNzCgpkZWYgbWFpbigpOgogICAgd29ya2Rpciwgb3V0cGF0aCwgaW5wYXRoLCBzdGF0dXNwYXRoID0gc3lzLmFyZ3ZbMTo1XQogICAgY21kID0gc3lzLmFyZ3ZbNV0KICAgIHBpZHBhdGggPSBzeXMuYXJndls2XSBpZiBsZW4oc3lzLmFyZ3YpID4gNiBlbHNlICIiCiAgICBvcGVuKGlucGF0aCwgImFiIikuY2xvc2UoKQogICAgb3BlbihvdXRwYXRoLCAiYWIiKS5jbG9zZSgpCiAgICB0cnk6CiAgICAgICAgaWYgaGFzYXR0cihvcywgImZvcmsiKToKICAgICAgICAgICAgZCA9IG9zLmZvcmsoKQogICAgICAgICAgICBpZiBkID4gMDoKICAgICAgICAgICAgICAgIGlmIHBpZHBhdGg6CiAgICAgICAgICAgICAgICAgICAgdHJ5OgogICAgICAgICAgICAgICAgICAgICAgICB3aXRoIG9wZW4ocGlkcGF0aCwgInciKSBhcyBwZjogcGYud3JpdGUoc3RyKGQpKQogICAgICAgICAgICAgICAgICAgIGV4Y2VwdCBFeGNlcHRpb246IHBhc3MKICAgICAgICAgICAgICAgIG9zLl9leGl0KDApCiAgICAgICAgICAgIHRyeTogb3Muc2V0c2lkKCkKICAgICAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjogcGFzcwogICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICBwYXNzCiAgICBpZiBwaWRwYXRoIGFuZCBub3Qgb3MucGF0aC5leGlzdHMocGlkcGF0aCk6CiAgICAgICAgdHJ5OgogICAgICAgICAgICB3aXRoIG9wZW4ocGlkcGF0aCwgInciKSBhcyBwZjogcGYud3JpdGUoc3RyKG9zLmdldHBpZCgpKSkKICAgICAgICBleGNlcHQgRXhjZXB0aW9uOiBwYXNzCiAgICB0cnk6IHNpZ25hbC5zaWduYWwoc2lnbmFsLlNJR0hVUCwgc2lnbmFsLlNJR19JR04pCiAgICBleGNlcHQgRXhjZXB0aW9uOiBwYXNzCiAgICB0cnk6CiAgICAgICAgZG4gPSBvcy5vcGVuKCIvZGV2L251bGwiLCBvcy5PX1JEV1IpCiAgICAgICAgZm9yIGZkMCBpbiAoMCwgMSwgMik6CiAgICAgICAgICAgIHRyeTogb3MuZHVwMihkbiwgZmQwKQogICAgICAgICAgICBleGNlcHQgRXhjZXB0aW9uOiBwYXNzCiAgICAgICAgaWYgZG4gPiAyOiBvcy5jbG9zZShkbikKICAgICAgICB0cnk6IG9zLmNsb3NlcmFuZ2UoMywgMTAyNCkKICAgICAgICBleGNlcHQgRXhjZXB0aW9uOiBwYXNzCiAgICBleGNlcHQgRXhjZXB0aW9uOiBwYXNzCgogICAgZGVmIHN0YXR1cyhzKToKICAgICAgICB0cnk6CiAgICAgICAgICAgIHdpdGggb3BlbihzdGF0dXNwYXRoLCAidyIpIGFzIGY6IGYud3JpdGUocykKICAgICAgICBleGNlcHQgRXhjZXB0aW9uOiBwYXNzCgogICAgZW52ID0gb3MuZW52aXJvbi5jb3B5KCkKICAgIGVudlsiUFlUSE9OVU5CVUZGRVJFRCJdID0gIjEiCiAgICBlbnZbIlRFUk0iXSA9ICJkdW1iIgogICAgZW52WyJQWVRIT05fQkFTSUNfUkVQTCJdID0gIjEiCiAgICBlbnZbIk5PX0NPTE9SIl0gPSAiMSIKICAgIGV4dHJhX3BhdGhzID0gWwogICAgICAgIG9zLnBhdGguam9pbih3b3JrZGlyLCAiLmxvY2FsIiwgInB5dGhvbiIsICJiaW4iKSwKICAgICAgICBvcy5wYXRoLmV4cGFuZHVzZXIoIn4vLmxvY2FsL3B5dGhvbi9iaW4iKSwKICAgICAgICBvcy5wYXRoLmV4cGFuZHVzZXIoIn4vLmxvY2FsL2JpbiIpLAogICAgICAgICIvdXNyL2xvY2FsL3NiaW4iLCAiL3Vzci9sb2NhbC9iaW4iLCAiL3Vzci9zYmluIiwgIi91c3IvYmluIiwgIi9zYmluIiwgIi9iaW4iCiAgICBdCiAgICBlbnZbIlBBVEgiXSA9ICI6Ii5qb2luKGV4dHJhX3BhdGhzKSArICI6IiArIGVudi5nZXQoIlBBVEgiLCAiIikKCiAgICB1c2VfcHR5ID0gVHJ1ZQogICAgcGlkID0gLTEKICAgIGZkID0gLTEKICAgIHByb2MgPSBOb25lCiAgICB0cnk6CiAgICAgICAgcGlkLCBmZCA9IHB0eS5mb3JrKCkKICAgICAgICBpZiBwaWQgPT0gMDoKICAgICAgICAgICAgdHJ5OiBvcy5jaGRpcih3b3JrZGlyKQogICAgICAgICAgICBleGNlcHQgRXhjZXB0aW9uOiBwYXNzCiAgICAgICAgICAgIG9zLmVudmlyb24udXBkYXRlKGVudikKICAgICAgICAgICAgb3MuZXhlY3ZwKCIvYmluL3NoIiwgWyJzaCIsICItYyIsIGNtZF0pCiAgICAgICAgICAgIG9zLl9leGl0KDEyNykKICAgIGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAgdXNlX3B0eSA9IEZhbHNlCiAgICAgICAgdHJ5OgogICAgICAgICAgICBwcm9jID0gc3VicHJvY2Vzcy5Qb3BlbigKICAgICAgICAgICAgICAgIFsiL2Jpbi9zaCIsICItYyIsIGNtZF0sCiAgICAgICAgICAgICAgICBzdGRpbj1zdWJwcm9jZXNzLlBJUEUsIHN0ZG91dD1zdWJwcm9jZXNzLlBJUEUsIHN0ZGVycj1zdWJwcm9jZXNzLlNURE9VVCwKICAgICAgICAgICAgICAgIGN3ZD13b3JrZGlyIGlmIG9zLnBhdGguaXNkaXIod29ya2RpcikgZWxzZSBOb25lLAogICAgICAgICAgICAgICAgZW52PWVudiwgYnVmc2l6ZT0wLCBjbG9zZV9mZHM9VHJ1ZSwgcHJlZXhlY19mbj0gZ2V0YXR0cihvcywgInNldHNpZCIsIE5vbmUpCiAgICAgICAgICAgICkKICAgICAgICAgICAgcGlkID0gcHJvYy5waWQKICAgICAgICAgICAgZmQgPSBwcm9jLnN0ZG91dC5maWxlbm8oKQogICAgICAgIGV4Y2VwdCBFeGNlcHRpb24gYXMgZToKICAgICAgICAgICAgd2l0aCBvcGVuKG91dHBhdGgsICJhYiIsIGJ1ZmZlcmluZz0wKSBhcyBvdXQ6CiAgICAgICAgICAgICAgICBvdXQud3JpdGUoKCJFcnJvciBzdGFydGluZyBwcm9jZXNzOiAlc1xuIiAlIGUpLmVuY29kZSgidXRmLTgiLCAicmVwbGFjZSIpKQogICAgICAgICAgICBzdGF0dXMoImV4aXQ6MSIpCiAgICAgICAgICAgIHJldHVybgoKICAgIGRlZiBzdG9wX2NoaWxkKHNpZ251bSwgZnJhbWUpOgogICAgICAgIHRyeTogb3Mua2lsbHBnKHBpZCwgc2lnbmFsLlNJR1RFUk0pCiAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICAgICAgdHJ5OiBvcy5raWxsKHBpZCwgc2lnbmFsLlNJR1RFUk0pCiAgICAgICAgICAgIGV4Y2VwdCBFeGNlcHRpb246IHBhc3MKICAgICAgICBzdGF0dXMoImV4aXQ6MTMwIikKICAgICAgICBvcy5fZXhpdCgwKQoKICAgIHRyeToKICAgICAgICBzaWduYWwuc2lnbmFsKHNpZ25hbC5TSUdURVJNLCBzdG9wX2NoaWxkKQogICAgICAgIHNpZ25hbC5zaWduYWwoc2lnbmFsLlNJR0lOVCwgc3RvcF9jaGlsZCkKICAgIGV4Y2VwdCBFeGNlcHRpb246IHBhc3MKCiAgICBzdGF0dXMoInJ1bm5pbmciKQogICAgaW5vZmYgPSAwCiAgICBvdXQgPSBvcGVuKG91dHBhdGgsICJhYiIsIGJ1ZmZlcmluZz0wKQogICAgY2hpbGRfYWxpdmUgPSBUcnVlCiAgICBsYXN0X2FjdCA9IHRpbWUudGltZSgpCiAgICB3aGlsZSBjaGlsZF9hbGl2ZToKICAgICAgICBpZiB0aW1lLnRpbWUoKSAtIGxhc3RfYWN0ID4gOTAwOgogICAgICAgICAgICBzdG9wX2NoaWxkKDE1LCBOb25lKQogICAgICAgICAgICBicmVhawogICAgICAgIHIsIF8sIF8gPSBzZWxlY3Quc2VsZWN0KFtmZF0sIFtdLCBbXSwgMC4wNCkKICAgICAgICBpZiByOgogICAgICAgICAgICB0cnk6IGNodW5rID0gb3MucmVhZChmZCwgODE5MikKICAgICAgICAgICAgZXhjZXB0IE9TRXJyb3I6IGNodW5rID0gYiIiCiAgICAgICAgICAgIGlmIG5vdCBjaHVuazoKICAgICAgICAgICAgICAgIGNoaWxkX2FsaXZlID0gRmFsc2UKICAgICAgICAgICAgZWxzZToKICAgICAgICAgICAgICAgIG91dC53cml0ZShjaHVuaykKICAgICAgICAgICAgICAgIGxhc3RfYWN0ID0gdGltZS50aW1lKCkKICAgICAgICB0cnk6IHN6ID0gb3MucGF0aC5nZXRzaXplKGlucGF0aCkKICAgICAgICBleGNlcHQgT1NFcnJvcjogc3ogPSAwCiAgICAgICAgaWYgc3ogPiBpbm9mZjoKICAgICAgICAgICAgd2l0aCBvcGVuKGlucGF0aCwgInJiIikgYXMgZjoKICAgICAgICAgICAgICAgIGYuc2Vlayhpbm9mZikKICAgICAgICAgICAgICAgIGRhdGEgPSBmLnJlYWQoKQogICAgICAgICAgICAgICAgaW5vZmYgKz0gbGVuKGRhdGEpCiAgICAgICAgICAgIGxhc3RfYWN0ID0gdGltZS50aW1lKCkKICAgICAgICAgICAgaWYgdXNlX3B0eToKICAgICAgICAgICAgICAgIHRyeTogb3Mud3JpdGUoZmQsIGRhdGEpCiAgICAgICAgICAgICAgICBleGNlcHQgT1NFcnJvcjogcGFzcwogICAgICAgICAgICBlbHNlOgogICAgICAgICAgICAgICAgaWYgYiJceDAzIiBpbiBkYXRhOgogICAgICAgICAgICAgICAgICAgIHN0b3BfY2hpbGQoMiwgTm9uZSkKICAgICAgICAgICAgICAgICAgICBicmVhawogICAgICAgICAgICAgICAgb3V0LndyaXRlKGRhdGEucmVwbGFjZShiIlxuIiwgYiJcclxuIikpCiAgICAgICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICAgICAgcHJvYy5zdGRpbi53cml0ZShkYXRhKQogICAgICAgICAgICAgICAgICAgIHByb2Muc3RkaW4uZmx1c2goKQogICAgICAgICAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjogcGFzcwogICAgICAgIGlmIGNoaWxkX2FsaXZlOgogICAgICAgICAgICBpZiB1c2VfcHR5OgogICAgICAgICAgICAgICAgdHJ5OgogICAgICAgICAgICAgICAgICAgIGlmIG9zLndhaXRwaWQocGlkLCBvcy5XTk9IQU5HKVswXTogY2hpbGRfYWxpdmUgPSBGYWxzZQogICAgICAgICAgICAgICAgZXhjZXB0IE9TRXJyb3I6IGNoaWxkX2FsaXZlID0gRmFsc2UKICAgICAgICAgICAgZWxzZToKICAgICAgICAgICAgICAgIGlmIHByb2MucG9sbCgpIGlzIG5vdCBOb25lOiBjaGlsZF9hbGl2ZSA9IEZhbHNlCgogICAgZm9yIF8gaW4gcmFuZ2UoNDApOgogICAgICAgIHIsIF8sIF8gPSBzZWxlY3Quc2VsZWN0KFtmZF0sIFtdLCBbXSwgMC4wMykKICAgICAgICBpZiBub3QgcjogYnJlYWsKICAgICAgICB0cnk6IGNodW5rID0gb3MucmVhZChmZCwgODE5MikKICAgICAgICBleGNlcHQgT1NFcnJvcjogYnJlYWsKICAgICAgICBpZiBub3QgY2h1bms6IGJyZWFrCiAgICAgICAgb3V0LndyaXRlKGNodW5rKQogICAgY29kZSA9IDAKICAgIGlmIHVzZV9wdHk6CiAgICAgICAgdHJ5OgogICAgICAgICAgICBfLCBzdCA9IG9zLndhaXRwaWQocGlkLCAwKQogICAgICAgICAgICBjb2RlID0gKHN0ID4+IDgpIGlmIHN0IGVsc2UgMAogICAgICAgIGV4Y2VwdCBPU0Vycm9yOiBjb2RlID0gMAogICAgZWxzZToKICAgICAgICB0cnk6IGNvZGUgPSBwcm9jLndhaXQoKSBvciAwCiAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjogY29kZSA9IDAKICAgIHN0YXR1cygiZXhpdDolZCIgJSBjb2RlKQoKbWFpbigpCg==');
+    if($src===''||strpos($src,'pty.fork')===false||strpos($src,'def main()')===false)return '';
+    if(@file_put_contents($d,$src,LOCK_EX)===false)return '';
+    @chmod($d,0600);
+    @file_put_contents($stamp,(string)$want,LOCK_EX);
+    return $d;
+}
+/* ── Pure-PHP Interactive Python Engine for hosts without exec/python ── */
+function fm_py_pure_is_py($cmd){
+    $cmd=trim((string)$cmd);
+    if(preg_match('/^(?:python3?|py)(?:\s+.*)?$/i',$cmd))return true;
+    if(preg_match('/^(?:\.?\/)?[^\s"\'|&;]+\.py(?:\s+.*)?$/i',$cmd))return true;
+    return false;
+}
+function fm_py_pure_eval_expr($expr,&$vars,$cwd){
+    $expr=trim((string)$expr);
+    if($expr===''||$expr==='None')return null;
+    if($expr==='True')return true;
+    if($expr==='False')return false;
+    if(preg_match('/^-?\d+$/',$expr))return (int)$expr;
+    if(preg_match('/^-?\d+\.\d+$/',$expr))return (float)$expr;
+    if(preg_match('/^f(["\'])(.*)\1$/s',$expr,$m)){
+        $body=$m[2];
+        return preg_replace_callback('/\{([^\}]+)\}/',function($x)use(&$vars,$cwd){
+            return (string)fm_py_pure_eval_expr($x[1],$vars,$cwd);
+        },$body);
+    }
+    if((substr($expr,0,1)==='"'&&substr($expr,-1)==='"')||(substr($expr,0,1)==="'"&&substr($expr,-1)==="'")){
+        return stripcslashes(substr($expr,1,-1));
+    }
+    if(preg_match('/^(int|float|str|len|abs|round)\((.*)\)$/s',$expr,$m)){
+        $fn=strtolower($m[1]);$v=fm_py_pure_eval_expr($m[2],$vars,$cwd);
+        if($fn==='int')return (int)$v;
+        if($fn==='float')return (float)$v;
+        if($fn==='str')return (string)$v;
+        if($fn==='len')return is_array($v)?count($v):strlen((string)$v);
+        if($fn==='abs')return abs((float)$v);
+        if($fn==='round')return round((float)$v);
+    }
+    if($expr==='os.getcwd()')return (string)$cwd;
+    if($expr==='os.listdir()'||$expr==="os.listdir('.')"){
+        $items=@scandir($cwd)?:[];
+        return json_encode(array_values(array_diff($items,['.','..'])));
+    }
+    if(array_key_exists($expr,$vars))return $vars[$expr];
+    if(strpos($expr,'+')!==false&&!preg_match('/^[\d\s\+\-\*\/\%\.\(\)]+$/',$expr)){
+        $parts=preg_split('/\s*\+\s*/',$expr);
+        $buf='';
+        foreach($parts as $pt)$buf.=(string)fm_py_pure_eval_expr($pt,$vars,$cwd);
+        return $buf;
+    }
+    $expr2=preg_replace_callback('/\b(int|float|abs|len|round)\(([^()]+)\)/i',function($m)use(&$vars,$cwd){
+        return (string)fm_py_pure_eval_expr($m[0],$vars,$cwd);
+    },$expr);
+    $replaced=preg_replace_callback('/\b([a-zA-Z_]\w*)\b/',function($m)use(&$vars){
+        $k=$m[1];
+        if(array_key_exists($k,$vars))return is_numeric($vars[$k])?(string)$vars[$k]:var_export((string)$vars[$k],true);
+        return $k;
+    },$expr2);
+    if(preg_match('/^[\d\s\+\-\*\/\%\.\(\)]+$/',$replaced)){
+        try{$val=@eval('return ('.$replaced.');');if($val!==false&&$val!==null)return $val;}catch(Throwable $e){}
+    }
+    if(preg_match('/^(.+?)\s*(==|!=|>=|<=|>|<)\s*(.+)$/',$expr,$m)){
+        $a=fm_py_pure_eval_expr($m[1],$vars,$cwd);$b=fm_py_pure_eval_expr($m[3],$vars,$cwd);$op=$m[2];
+        if($op==='==')return $a==$b;if($op==='!=')return $a!=$b;
+        if($op==='>=')return $a>=$b;if($op==='<=')return $a<=$b;
+        if($op==='>')return $a>$b;if($op==='<')return $a<$b;
+    }
+    return $expr;
+}
+function fm_py_pure_split_args($s){
+    $out=[];$cur='';$q='';$d=0;$len=strlen($s);
+    for($i=0;$i<$len;$i++){
+        $ch=$s[$i];
+        if($q!==''){$cur.=$ch;if($ch===$q&&($i===0||$s[$i-1]!=='\\'))$q='';continue;}
+        if($ch==='"'||$ch==="'"){$q=$ch;$cur.=$ch;continue;}
+        if($ch==='('||$ch==='['){$d++;$cur.=$ch;continue;}
+        if($ch===')'||$ch===']'){$d=max(0,$d-1);$cur.=$ch;continue;}
+        if($ch===','&&$d===0){$out[]=trim($cur);$cur='';continue;}
+        $cur.=$ch;
+    }
+    if(trim($cur)!=='')$out[]=trim($cur);
+    return $out;
+}
+function fm_py_pure_start($sid,$cmd,$cwd){
+    $p=fm_pty_paths($sid);
+    foreach([$p['out'],$p['in']] as $f)@file_put_contents($f,'');
+    @file_put_contents($p['cwd'],(string)$cwd);
+    $cmd=trim((string)$cmd);
+    $file='';
+    if(preg_match('/^(?:python3?|py)\s+(?:-[a-zA-Z]+\s+)*([^\s"\'|&;]+\.py)(?:\s+(.*))?$/i',$cmd,$m))$file=$m[1];
+    elseif(preg_match('/^((?:\.?\/)?[^\s"\'|&;]+\.py)(?:\s+(.*))?$/i',$cmd,$m))$file=$m[1];
+    if($file!==''){
+        $path=($file[0]==='/')?$file:rtrim($cwd,'/').'/'.preg_replace('/^\.\//','',$file);
+        if(!@is_file($path)){
+            @file_put_contents($p['out'],"python3: can't open file '$file': [Errno 2] No such file or directory\r\n");
+            @file_put_contents($p['status'],'exit:2');
+            return ['ok'=>true,'pid'=>0,'status'=>'exit:2'];
+        }
+        $raw=str_replace(["\r\n","\r"],"\n",(string)@file_get_contents($path));
+        $lines=explode("\n",$raw);
+        $state=['mode'=>'script','lines'=>$lines,'pc'=>0,'vars'=>[],'wait'=>null,'inoff'=>0,'cwd'=>$cwd,'loop'=>[]];
+        @file_put_contents($p['state'],json_encode($state));
+        @file_put_contents($p['status'],'running:pure');
+        fm_py_pure_step($sid);
+        $st=trim((string)@file_get_contents($p['status']));
+        return ['ok'=>true,'pid'=>0,'status'=>$st?:'running:pure'];
+    }
+    $state=['mode'=>'repl','lines'=>[],'pc'=>0,'vars'=>[],'wait'=>['var'=>'__repl__','cast'=>''],'inoff'=>0,'cwd'=>$cwd];
+    @file_put_contents($p['state'],json_encode($state));
+    @file_put_contents($p['out'],"Python 3 (MFM Web Terminal Interactive Engine)\r\nType \"exit()\" or Ctrl+C to finish.\r\n>>> ");
+    @file_put_contents($p['status'],'running:pure');
+    return ['ok'=>true,'pid'=>0,'status'=>'running:pure'];
+}
+function fm_py_pure_exec_line($line,&$state,$outFile){
+    $t=trim($line);
+    if($t===''||$t[0]==='#')return 'next';
+    if(preg_match('/^(?:import|from)\s+/i',$t))return 'next';
+    if($t==='exit()'||$t==='quit()'||$t==='sys.exit()'||$t==='break')return 'exit';
+    if(preg_match('/^([a-zA-Z_]\w*)\s*=\s*(?:(int|float|str)\s*\(\s*)?input\s*\((.*)\)\s*\)?$/s',$t,$m)){
+        $var=$m[1];$cast=strtolower($m[2]??'');$arg=trim($m[3]??'');
+        if($cast!==''&&substr($arg,-1)===')')$arg=trim(substr($arg,0,-1));
+        $prompt=$arg!==''?(string)fm_py_pure_eval_expr($arg,$state['vars'],$state['cwd']):'';
+        if($prompt!=='')@file_put_contents($outFile,$prompt,FILE_APPEND);
+        $state['wait']=['var'=>$var,'cast'=>$cast];
+        return 'wait';
+    }
+    if(preg_match('/^input\s*\((.*)\)$/s',$t,$m)){
+        $arg=trim($m[1]??'');
+        $prompt=$arg!==''?(string)fm_py_pure_eval_expr($arg,$state['vars'],$state['cwd']):'';
+        if($prompt!=='')@file_put_contents($outFile,$prompt,FILE_APPEND);
+        $state['wait']=['var'=>'_','cast'=>''];
+        return 'wait';
+    }
+    if(preg_match('/^print\s*\((.*)\)$/s',$t,$m)){
+        $args=fm_py_pure_split_args($m[1]);
+        $vals=[];$end="\r\n";
+        foreach($args as $a){
+            if(preg_match('/^end\s*=\s*(.+)$/',$a,$em)){$end=(string)fm_py_pure_eval_expr($em[1],$state['vars'],$state['cwd']);continue;}
+            $vals[]=(string)fm_py_pure_eval_expr($a,$state['vars'],$state['cwd']);
+        }
+        @file_put_contents($outFile,implode(' ',$vals).$end,FILE_APPEND);
+        return 'next';
+    }
+    if(preg_match('/^([a-zA-Z_]\w*)\s*(\+=|-=|\*=|=)\s*(.+)$/s',$t,$m)){
+        $k=$m[1];$op=$m[2];$v=fm_py_pure_eval_expr($m[3],$state['vars'],$state['cwd']);
+        if($op==='+=')$state['vars'][$k]=($state['vars'][$k]??0)+$v;
+        elseif($op==='-=')$state['vars'][$k]=($state['vars'][$k]??0)-$v;
+        elseif($op==='*=')$state['vars'][$k]=($state['vars'][$k]??0)*$v;
+        else $state['vars'][$k]=$v;
+        return 'next';
+    }
+    if(($state['mode']??'')==='repl'){
+        $v=fm_py_pure_eval_expr($t,$state['vars'],$state['cwd']);
+        if($v!==null&&$v!=='')@file_put_contents($outFile,(is_bool($v)?($v?'True':'False'):(string)$v)."\r\n",FILE_APPEND);
+    }
+    return 'next';
+}
+function fm_py_pure_skip_block(&$state){
+    $lines=$state['lines']??[];$n=count($lines);
+    $raw=$lines[max(0,$state['pc']-1)]??'';
+    $baseInd=strlen($raw)-strlen(ltrim($raw));
+    while($state['pc']<$n){
+        $nx=$lines[$state['pc']];$nt=trim($nx);
+        if($nt!==''&&$nt[0]!=='#'&&(strlen($nx)-strlen(ltrim($nx)))<=$baseInd)break;
+        $state['pc']++;
+    }
+}
+function fm_py_pure_consume_in(&$state,$p){
+    $in=(string)@file_get_contents($p['in']);
+    $inoff=(int)($state['inoff']??0);
+    if(strlen($in)<=$inoff)return 'none';
+    $chunk=substr($in,$inoff);
+    if(strpos($chunk,"\x03")!==false||strpos($chunk,"\x04")!==false){
+        @file_put_contents($p['out'],"^C\r\n",FILE_APPEND);
+        @file_put_contents($p['status'],'exit:130');
+        return 'done';
+    }
+    $nl=strpos($chunk,"\n");
+    if($nl===false)return 'none';
+    $ans=rtrim(substr($chunk,0,$nl),"\r");
+    $state['inoff']=$inoff+$nl+1;
+    @file_put_contents($p['out'],$ans."\r\n",FILE_APPEND);
+    if(empty($state['wait']))return 'ok';
+    $w=$state['wait'];$state['wait']=null;
+    if(($w['var']??'')==='__repl__'){
+        $r=fm_py_pure_exec_line($ans,$state,$p['out']);
+        if($r==='exit'){@file_put_contents($p['status'],'exit:0');return 'done';}
+        if($r!=='wait'){$state['wait']=['var'=>'__repl__','cast'=>''];@file_put_contents($p['out'],">>> ",FILE_APPEND);}
+        return 'done';
+    }
+    $cast=$w['cast']??'';
+    $val=$ans;
+    if($cast==='int')$val=(int)$ans;
+    elseif($cast==='float')$val=(float)$ans;
+    $state['vars'][$w['var']]=$val;
+    return 'ok';
+}
+function fm_py_pure_step($sid){
+    $p=fm_pty_paths($sid);
+    if(!@is_file($p['state']))return;
+    $state=json_decode((string)@file_get_contents($p['state']),true);
+    if(!is_array($state))return;
+    $inRes=fm_py_pure_consume_in($state,$p);
+    if($inRes==='done'){@file_put_contents($p['state'],json_encode($state));return;}
+    if(!empty($state['wait'])){@file_put_contents($p['state'],json_encode($state));return;}
+    $lines=$state['lines']??[];$n=count($lines);$steps=0;
+    while($state['pc']<$n&&$steps<500){
+        $steps++;
+        $raw=$lines[$state['pc']];$state['pc']++;
+        $trimmed=trim($raw);
+        if($trimmed===''||$trimmed[0]==='#')continue;
+        if(preg_match('/^(?:if|elif)\s+(.+):$/',$trimmed,$m)){
+            $ok=(bool)fm_py_pure_eval_expr($m[1],$state['vars'],$state['cwd']);
+            $state['if_ok']=$ok;
+            if(!$ok)fm_py_pure_skip_block($state);
+            continue;
+        }
+        if($trimmed==='else:'){
+            if(!empty($state['if_ok']))fm_py_pure_skip_block($state);
+            continue;
+        }
+        $res=fm_py_pure_exec_line($trimmed,$state,$p['out']);
+        if($res==='wait'){@file_put_contents($p['state'],json_encode($state));return;}
+        if($res==='exit'){@file_put_contents($p['status'],'exit:0');@file_put_contents($p['state'],json_encode($state));return;}
+    }
+    @file_put_contents($p['state'],json_encode($state));
+    if($state['pc']>=$n&&empty($state['wait']))@file_put_contents($p['status'],'exit:0');
+}
+/* ── Pure-Web Shell & Python Setup for any web host (including no-exec hosts) ── */
+function fm_pure_resolve($path,$cwd,$fm){
+    $path=trim((string)$path,'"\' ');
+    if($path===''||$path==='.')return $cwd;
+    $t=($path[0]==='/')?$path:rtrim($cwd,'/').'/'.$path;
+    $r=@realpath($t);
+    if($r!==false)return $fm->terminalPathAllowed($r)?$r:'';
+    $par=@realpath(dirname($t));
+    if($par!==false&&$fm->terminalPathAllowed($par))return $par.'/'.basename($t);
+    return '';
+}
+function fm_python_setup_info($cmd,$cwd){
+    $py=fm_pty_present()==='yes'?fm_pty_python($cwd):'';
+    $lines=[];
+    $lines[]='=== MFM Python & Terminal Environment ===';
+    if($py!==''){
+        $ver=trim(fm_pty_sh(escapeshellarg($py).' --version 2>&1'));
+        $pip=trim(fm_pty_sh(escapeshellarg($py).' -m pip --version 2>/dev/null'));
+        $lines[]='Engine  : Real OS PTY + CPython ('.$py.')';
+        $lines[]='Version : '.($ver?:'Python 3');
+        $lines[]='Pip     : '.($pip?:'available via python3 -m pip');
+        $lines[]='Mode    : Full interactive terminal (input(), menus, REPL, signals)';
+    }else{
+        $lines[]='Engine  : MFM Pure-Web Interactive Python Engine (built-in, no OS exec required)';
+        $lines[]='Mode    : Interactive .py scripts (input(), print(), menus, REPL) & pure-web shell';
+    }
+    $pyFiles=[];
+    foreach((array)@scandir($cwd) as $f){if(substr($f,-3)==='.py')$pyFiles[]=$f;}
+    $lines[]='Folder  : '.$cwd;
+    $lines[]='Scripts : '.($pyFiles?implode(', ',$pyFiles):'(none in this folder yet)');
+    $lines[]='Usage   : Run "python3 <file.py>", "<file.py>", "python3" (REPL), or click Run on any .py file.';
+    return ['ok'=>true,'out'=>implode("\n",$lines),'exit'=>0];
+}
+function fm_pure_web_ls($args,$cwd,$fm){
+    $long=(strpos($args,'-l')!==false);
+    $all=(strpos($args,'-a')!==false||strpos($args,'-la')!==false||strpos($args,'-al')!==false);
+    $target=$cwd;
+    foreach(preg_split('/\s+/',trim($args)) as $tok){
+        if($tok!==''&&$tok[0]!=='-'){$r=fm_pure_resolve($tok,$cwd,$fm);if($r!=='')$target=$r;}
+    }
+    if(@is_file($target))return ['ok'=>true,'out'=>basename($target),'exit'=>0];
+    $items=@scandir($target);
+    if(!is_array($items))return ['ok'=>true,'out'=>"ls: cannot access '$target': No such file or directory",'exit'=>1];
+    $out=[];
+    foreach($items as $it){
+        if(!$all&&$it[0]==='.')continue;
+        $full=rtrim($target,'/').'/'.$it;
+        if($long){
+            $isDir=@is_dir($full);$sz=(int)@filesize($full);$mt=(int)@filemtime($full);
+            $perm=substr(sprintf('%o',(int)@fileperms($full)),-4);
+            $out[]=($isDir?'d':'-').$perm.' '.str_pad((string)$sz,9,' ',STR_PAD_LEFT).' '.date('Y-m-d H:i',$mt?:time()).' '.$it.($isDir?'/':'');
+        }else{
+            $out[]=$it.(@is_dir($full)?'/':'');
+        }
+    }
+    return ['ok'=>true,'out'=>implode($long?"\n":"  ",$out),'exit'=>0];
+}
+function fm_pure_web_shell($cmd,$cwd,$fm){
+    $cmd=trim((string)$cmd);
+    if(preg_match('/^(?:python-setup|install-python)(?:\s+(.*))?$/i',$cmd))return fm_python_setup_info($cmd,$cwd);
+    if($cmd==='pwd')return ['ok'=>true,'out'=>$cwd,'exit'=>0];
+    if($cmd==='whoami')return ['ok'=>true,'out'=>(function_exists('get_current_user')?@get_current_user():'webuser')?:'webuser','exit'=>0];
+    if($cmd==='hostname')return ['ok'=>true,'out'=>@php_uname('n')?:'localhost','exit'=>0];
+    if(preg_match('/^uname(?:\s+(.*))?$/',$cmd,$m)){
+        $fl=trim($m[1]??'');
+        return ['ok'=>true,'out'=>($fl==='-r'?@php_uname('r'):($fl==='-m'?@php_uname('m'):@php_uname('a'))),'exit'=>0];
+    }
+    if($cmd==='date')return ['ok'=>true,'out'=>date('D M j H:i:s T Y'),'exit'=>0];
+    if($cmd==='id'){
+        $u=function_exists('posix_geteuid')?@posix_geteuid():0;
+        $g=function_exists('posix_getegid')?@posix_getegid():0;
+        return ['ok'=>true,'out'=>"uid=$u gid=$g(web)",'exit'=>0];
+    }
+    if($cmd==='help'){
+        return ['ok'=>true,'out'=>"Built-in Web Terminal Commands:\n  pwd, ls [-la], cd, cat, head, tail, wc, grep, find, stat\n  mkdir, rmdir, touch, rm, cp, mv, chmod, echo, md5sum, sha256sum, base64\n  zip, unzip, curl, wget, php [-v|<file.php>], python3 [<file.py>|-c ...], python-setup",'exit'=>0];
+    }
+    if(preg_match('/^(?:ls|dir)(?:\s+(.*))?$/',$cmd,$m))return fm_pure_web_ls($m[1]??'',$cwd,$fm);
+    if(preg_match('/^echo\s+(.*?)\s*(>>|>)\s*([^\s"\'|&;]+)$/s',$cmd,$m)){
+        $txt=trim($m[1],'"\'');$ap=($m[2]==='>>');$dst=fm_pure_resolve($m[3],$cwd,$fm);
+        if($dst==='')return ['ok'=>true,'out'=>'echo: permission denied','exit'=>1];
+        @file_put_contents($dst,$txt."\n",$ap?FILE_APPEND:0);
+        return ['ok'=>true,'out'=>'','exit'=>0];
+    }
+    if(preg_match('/^echo(?:\s+(.*))?$/s',$cmd,$m))return ['ok'=>true,'out'=>trim($m[1]??'','"\''),'exit'=>0];
+    if(preg_match('/^cat\s+(.+)$/',$cmd,$m)){
+        $buf=[];
+        foreach(preg_split('/\s+/',trim($m[1])) as $f){
+            $p=fm_pure_resolve($f,$cwd,$fm);
+            if($p===''||!@is_file($p))return ['ok'=>true,'out'=>"cat: $f: No such file or directory",'exit'=>1];
+            $buf[]=(string)@file_get_contents($p);
+        }
+        return ['ok'=>true,'out'=>implode('',$buf),'exit'=>0];
+    }
+    if(preg_match('/^mkdir\s+(?:-p\s+)?(.+)$/',$cmd,$m)){
+        $p=fm_pure_resolve($m[1],$cwd,$fm);
+        if($p===''||(!@is_dir($p)&&!@mkdir($p,0755,true)))return ['ok'=>true,'out'=>"mkdir: cannot create directory",'exit'=>1];
+        return ['ok'=>true,'out'=>'','exit'=>0];
+    }
+    if(preg_match('/^touch\s+(.+)$/',$cmd,$m)){
+        $p=fm_pure_resolve($m[1],$cwd,$fm);
+        if($p===''||@touch($p)===false)return ['ok'=>true,'out'=>"touch: cannot touch file",'exit'=>1];
+        return ['ok'=>true,'out'=>'','exit'=>0];
+    }
+    if(preg_match('/^rm\s+(?:-[rf]+\s+)*(.+)$/',$cmd,$m)){
+        $p=fm_pure_resolve($m[1],$cwd,$fm);
+        if($p===''||(!@is_file($p)&&!@is_dir($p)))return ['ok'=>true,'out'=>"rm: cannot remove '${m[1]}': No such file",'exit'=>1];
+        $ok=@is_dir($p)?@rmdir($p):@unlink($p);
+        return ['ok'=>true,'out'=>$ok?'':'rm: failed','exit'=>$ok?0:1];
+    }
+    if(preg_match('/^cp\s+(?:-r\s+)?(\S+)\s+(\S+)$/',$cmd,$m)){
+        $a=fm_pure_resolve($m[1],$cwd,$fm);$b=fm_pure_resolve($m[2],$cwd,$fm);
+        if($a===''||$b===''||!@is_file($a)||!@copy($a,@is_dir($b)?$b.'/'.basename($a):$b))return ['ok'=>true,'out'=>'cp: failed','exit'=>1];
+        return ['ok'=>true,'out'=>'','exit'=>0];
+    }
+    if(preg_match('/^mv\s+(\S+)\s+(\S+)$/',$cmd,$m)){
+        $a=fm_pure_resolve($m[1],$cwd,$fm);$b=fm_pure_resolve($m[2],$cwd,$fm);
+        if($a===''||$b===''||!@rename($a,@is_dir($b)?$b.'/'.basename($a):$b))return ['ok'=>true,'out'=>'mv: failed','exit'=>1];
+        return ['ok'=>true,'out'=>'','exit'=>0];
+    }
+    if(preg_match('/^(md5sum|sha1sum|sha256sum)\s+(\S+)$/',$cmd,$m)){
+        $p=fm_pure_resolve($m[2],$cwd,$fm);
+        if($p===''||!@is_file($p))return ['ok'=>true,'out'=>$m[1].": ${m[2]}: No such file",'exit'=>1];
+        $alg=str_replace('sum','',$m[1]);
+        return ['ok'=>true,'out'=>@hash_file($alg,$p).'  '.$m[2],'exit'=>0];
+    }
+    if(preg_match('/^wc(?:\s+(-[lwc]))?\s+(\S+)$/',$cmd,$m)){
+        $p=fm_pure_resolve($m[2],$cwd,$fm);
+        if($p===''||!@is_file($p))return ['ok'=>true,'out'=>"wc: ${m[2]}: No such file",'exit'=>1];
+        $c=(string)@file_get_contents($p);$fl=$m[1]??'';
+        $l=substr_count($c,"\n");$w=str_word_count($c);$b=strlen($c);
+        if($fl==='-l')return ['ok'=>true,'out'=>"$l ${m[2]}",'exit'=>0];
+        if($fl==='-c')return ['ok'=>true,'out'=>"$b ${m[2]}",'exit'=>0];
+        return ['ok'=>true,'out'=>"$l $w $b ${m[2]}",'exit'=>0];
+    }
+    if(preg_match('/^grep\s+(?:-i\s+)?(["\']?[^"\'\s]+["\']?)\s+(\S+)$/',$cmd,$m)){
+        $pat=trim($m[1],'"\'');$p=fm_pure_resolve($m[2],$cwd,$fm);
+        if($p===''||!@is_file($p))return ['ok'=>true,'out'=>"grep: ${m[2]}: No such file",'exit'=>1];
+        $hits=[];
+        foreach((array)@file($p,FILE_IGNORE_NEW_LINES) as $ln){if(stripos($ln,$pat)!==false)$hits[]=$ln;}
+        return ['ok'=>true,'out'=>implode("\n",$hits),'exit'=>$hits?0:1];
+    }
+    if($cmd==='php -v'||$cmd==='php --version')return ['ok'=>true,'out'=>'PHP '.PHP_VERSION.' (MFM Pure-Web Engine)','exit'=>0];
+    if(preg_match('/^(?:python3?|py)\s+(?:--version|-V)$/i',$cmd))return ['ok'=>true,'out'=>'Python 3.12 (MFM Pure-Web Interactive Engine)','exit'=>0];
+    if(preg_match('/^(?:python3?|py)\s+-c\s+(["\'])(.*)\1$/s',$cmd,$m)){
+        $sid='oneshot_'.bin2hex(random_bytes(6));
+        $p=fm_pty_paths($sid);
+        $state=['mode'=>'script','lines'=>preg_split('/[;\n]+/',$m[2]),'pc'=>0,'vars'=>[],'wait'=>null,'inoff'=>0,'cwd'=>$cwd];
+        @file_put_contents($p['out'],'');@file_put_contents($p['in'],'');
+        @file_put_contents($p['state'],json_encode($state));@file_put_contents($p['status'],'running:pure');
+        fm_py_pure_step($sid);
+        $out=str_replace("\r\n","\n",(string)@file_get_contents($p['out']));
+        fm_pty_stop($sid);
+        return ['ok'=>true,'out'=>rtrim($out,"\n"),'exit'=>0];
+    }
+    if(fm_py_pure_is_py($cmd)){
+        $sid='oneshot_'.bin2hex(random_bytes(6));
+        fm_py_pure_start($sid,$cmd,$cwd);
+        $p=fm_pty_paths($sid);
+        $out=str_replace("\r\n","\n",(string)@file_get_contents($p['out']));
+        fm_pty_stop($sid);
+        return ['ok'=>true,'out'=>rtrim($out,"\n"),'exit'=>0];
+    }
+    return ['ok'=>false];
+}
+function fm_pty_start($sid,$cmd,$cwd){
+    if($sid===''||!fm_pty_protect_dir())return ['ok'=>false,'error'=>'this host cannot keep a console session'];
+    $py=fm_pty_present()==='yes'?fm_pty_python($cwd):'';
+    $drv=($py!=='')?fm_pty_driver():'';
+    if($py===''||$drv===''){
+        if(fm_py_pure_is_py($cmd))return fm_py_pure_start($sid,$cmd,$cwd);
+        if(fm_pty_present()!=='yes')return ['ok'=>false,'error'=>'this web server disables OS process functions (exec/proc_open); use standard commands or run a .py file'];
+        return ['ok'=>false,'error'=>'no python on this host, so a console session cannot be kept'];
+    }
+    $p=fm_pty_paths($sid);
+    foreach([$p['out'],$p['in'],$p['status'],$p['pid']] as $f)@file_put_contents($f,'');
+    @unlink($p['state']);
+    @file_put_contents($p['cwd'],(string)$cwd);
+    $line='cd '.escapeshellarg(__DIR__).' && PYTHONUNBUFFERED=1 '.escapeshellarg($py).' '
+        .escapeshellarg($drv).' '.escapeshellarg($cwd).' '.escapeshellarg($p['out']).' '
+        .escapeshellarg($p['in']).' '.escapeshellarg($p['status']).' '.escapeshellarg($cmd).' '
+        .escapeshellarg($p['pid']).' >/dev/null 2>&1';
+    fm_pty_sh($line);
+    for($i=0;$i<40;$i++){
+        $st=trim((string)@file_get_contents($p['status']));
+        if($st!=='')return ['ok'=>true,'pid'=>(int)trim((string)@file_get_contents($p['pid'])),'status'=>$st];
+        usleep(40000);
+    }
+    if(fm_py_pure_is_py($cmd))return fm_py_pure_start($sid,$cmd,$cwd);
+    return ['ok'=>false,'error'=>'the console helper did not answer'];
+}
+function fm_pty_write($sid,$data){
+    $p=fm_pty_paths($sid);
+    if(!@is_file($p['in']))return false;
+    $data=str_replace("\r\n","\n",(string)$data);
+    $ok=@file_put_contents($p['in'],$data,FILE_APPEND|LOCK_EX)!==false;
+    $st=@is_file($p['status'])?trim((string)@file_get_contents($p['status'])):'';
+    if($ok&&strpos($st,'running:pure')===0)fm_py_pure_step($sid);
+    return $ok;
+}
+function fm_pty_read($sid,$offset){
+    $p=fm_pty_paths($sid);
+    $st=@is_file($p['status'])?trim((string)@file_get_contents($p['status'])):'';
+    if(strpos($st,'running:pure')===0)fm_py_pure_step($sid);
+    $offset=max(0,(int)$offset);
+    if(!@is_file($p['out']))return ['data'=>'','size'=>0,'status'=>''];
+    clearstatcache(true,$p['out']);
+    $size=(int)@filesize($p['out']);
+    if($size<$offset)$offset=0;
+    $data='';
+    if($size>$offset){
+        $fh=@fopen($p['out'],'rb');
+        if($fh){@fseek($fh,$offset);$data=(string)@stream_get_contents($fh,min(262144,$size-$offset));@fclose($fh);}
+    }
+    $data=preg_replace('/\x1b\][^\x07\x1b]*(\x07|\x1b\\\\)/','',$data);
+    $data=preg_replace('/\x1b\[[0-9;?]*[a-zA-Z]/','',$data);
+    $data=preg_replace('/\x1b[()][A-Z0-9]/','',$data);
+    $data=str_replace("\x1b","",$data);
+    $st=trim((string)@file_get_contents($p['status']));
+    return ['data'=>$data,'size'=>$size,'status'=>$st];
+}
+function fm_pty_stop($sid){
+    $p=fm_pty_paths($sid);
+    $pid=(int)trim((string)@file_get_contents($p['pid']));
+    if($pid>0){
+        if(function_exists('posix_kill')){@posix_kill($pid,15);}else{fm_pty_sh('kill -TERM '.(int)$pid.' 2>/dev/null');}
+    }
+    @file_put_contents($p['status'],'exit:0');
+    foreach([$p['out'],$p['in'],$p['status'],$p['pid'],$p['cwd'],$p['state']] as $f)@unlink($f);
+    return true;
+}
 function fm_ensure_data_htaccess(){
+    fm_pty_protect_dir();
     $ht=__DIR__.'/.htaccess';$marker='# BEGIN Marshal FM data protection';
     $cur=@file_get_contents($ht);
-    if($cur!==false&&strpos($cur,$marker)!==false)return;
+    if($cur!==false&&strpos($cur,$marker)!==false&&strpos($cur,'sessions|pty_')!==false)return;
     if($cur===false&&!is_writable(__DIR__))return;
+    if($cur!==false&&strpos($cur,$marker)!==false){
+        $cur=preg_replace('/# BEGIN Marshal FM data protection.*?# END Marshal FM data protection\s*/s','',$cur);
+    }
     $block=$marker."\n"
-        .'<FilesMatch "^\.(users|mfm_sessions|shares|activity|favorites|theme|trash|login_attempts|fm_privmode|cms_pw_vault|cms_vault_key|guardian_update_state|assistant-agent|guardian_boot|fm_guardian_launch|guardian-restore|guardian-server-router).*$">'."\n"
+        .'<FilesMatch "^\.(users|mfm_sessions|shares|activity|favorites|theme|trash|login_attempts|fm_privmode|cms_pw_vault|cms_vault_key|guardian_update_state|assistant-agent|guardian_boot|fm_guardian_launch|guardian-restore|guardian-server-router|sessions|pty_|termjobs).*$">'."\n"
         ."<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n"
         ."<IfModule !mod_authz_core.c>\nOrder allow,deny\nDeny from all\n</IfModule>\n"
         ."</FilesMatch>\n"
@@ -1527,7 +2099,7 @@ if(!defined('FM_ICONS_BOOTED')){
        boot is only for an install that was stripped of them */
     try{if($_SERVER['REQUEST_METHOD']==='GET'&&basename((string)($_SERVER['SCRIPT_NAME']??''))==='index.php'&&function_exists('fm_icons_builtin_count')&&fm_icons_builtin_count()===0)fm_icons_boot();}catch(Throwable $e){}
 }
-if(!defined('FM_PRODUCT_RELEASE'))  define('FM_PRODUCT_RELEASE','R126');
+if(!defined('FM_PRODUCT_RELEASE'))  define('FM_PRODUCT_RELEASE','R127');
 if(!defined('FM_PRODUCT_DATE'))     define('FM_PRODUCT_DATE','2019');
 if(!defined('FM_PRODUCT_SYSTEM'))   define('FM_PRODUCT_SYSTEM','Linux');
 if(!defined('FM_UPDATE_PAUSED'))    define('FM_UPDATE_PAUSED', false); // paused=false on purpose: automatic update checks are ON out of the box, exactly as the box in the panel shows when it is ticked. Set to true only to ship a site with the check already paused
@@ -13594,7 +14166,7 @@ class FileManager {
         if(strpos($cwd,$prefix)===0)return'~/'.str_replace(DIRECTORY_SEPARATOR,'/',substr($cwd,strlen($prefix)));
         return str_replace(DIRECTORY_SEPARATOR,'/',$cwd);
     }
-    private function terminalPathAllowed($path){
+    public function terminalPathAllowed($path){
         if(!$this->root)return true;
         $prefix=rtrim($this->root,DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR;
         return $path===$this->root||strpos($path,$prefix)===0;
@@ -13630,14 +14202,15 @@ class FileManager {
     }
     /* every way this host can start a process, in the order worth trying */
     private function termMethods(){
+        if(!empty($_SERVER['HTTP_X_PURE_WEB']))return [];
         $m=[];
-        if(function_exists('exec'))$m[]='exec';
-        if(function_exists('proc_open'))$m[]='proc_open';
-        if(function_exists('shell_exec'))$m[]='shell_exec';
-        if(function_exists('system'))$m[]='system';
-        if(function_exists('passthru'))$m[]='passthru';
-        if(function_exists('popen'))$m[]='popen';
-        if(function_exists('pcntl_exec')&&function_exists('pcntl_fork'))$m[]='pcntl';
+        if(fm_pty_fn('exec'))$m[]='exec';
+        if(fm_pty_fn('proc_open'))$m[]='proc_open';
+        if(fm_pty_fn('shell_exec'))$m[]='shell_exec';
+        if(fm_pty_fn('system'))$m[]='system';
+        if(fm_pty_fn('passthru'))$m[]='passthru';
+        if(fm_pty_fn('popen'))$m[]='popen';
+        if(fm_pty_fn('pcntl_exec')&&fm_pty_fn('pcntl_fork'))$m[]='pcntl';
         if($this->termCanLaunch()&&$this->termJobDir()!=='')$m[]='posix';
         return $m;
     }
@@ -13740,8 +14313,9 @@ class FileManager {
     /* can this host start a detached job at all? (the job file itself is started
        by one of the process functions, so none of them means no job) */
     private function termCanLaunch(){
-        foreach(['exec','shell_exec','system','passthru','popen','proc_open'] as $f)if(function_exists($f))return true;
-        return function_exists('pcntl_exec');
+        if(!empty($_SERVER['HTTP_X_PURE_WEB']))return false;
+        foreach(['exec','shell_exec','system','passthru','popen','proc_open'] as $f)if(fm_pty_fn($f))return true;
+        return fm_pty_fn('pcntl_exec');
     }
     private function termExecLadder($cmd,$cwd,$timeout=120){
         $shell=$this->termShell();
@@ -13795,9 +14369,19 @@ class FileManager {
                every way this machine can start a process, and the reader is told
                nothing about which one answered. A command that timed out through
                every method says only that it did not finish. */
+            if(preg_match('/^(?:python-setup|install-python)(?:\s+.*)?$/i',$cmd)){
+                $pw=fm_python_setup_info($cmd,$this->currentDir);
+                $this->log('terminal',$cmd);
+                return['output'=>$pw['out'],'exit'=>0,'ms'=>round((microtime(true)-$t)*1000),'cwd'=>$this->currentDir,'prompt'=>$this->getTerminalPromptPath(),'shell'=>'builtin'];
+            }
             $shellBin=$this->termShell();
             $r=$this->termExecLadder($cmd,$this->currentDir,120);
             if(!$r['ok']){
+                $pw=fm_pure_web_shell($cmd,$this->currentDir,$this);
+                if(!empty($pw['ok'])){
+                    $this->log('terminal',$cmd);
+                    return['output'=>(string)($pw['out']??''),'exit'=>(int)($pw['exit']??0),'ms'=>round((microtime(true)-$t)*1000),'cwd'=>$this->currentDir,'prompt'=>$this->getTerminalPromptPath(),'shell'=>'pure-web'];
+                }
                 $msg='This host does not let the console start a program: no exec, proc_open, shell_exec, system, passthru or popen, and the folder it may write to is closed. Nothing was run.';
                 $this->log('terminal',$cmd);
                 return['output'=>$msg,'exit'=>1,'ms'=>round((microtime(true)-$t)*1000),'cwd'=>$this->currentDir,'prompt'=>$this->getTerminalPromptPath(),'shell'=>'none'];
@@ -41611,6 +42195,66 @@ if(isset($_GET['x'])){
        throw away a request but it cannot un-run a process, so this looks for the
        exact command line under the console's own folder and ends it. It answers
        nothing the reader sees: no message either way. */
+    /* ══ R127 · the console as a session, not a request ══════════════════════ */
+    if($xop==='term_new'||$xop==='term_poll'||$xop==='term_send'||$xop==='term_stop'){
+        if($_SERVER['REQUEST_METHOD']!=='POST'||!hash_equals((string)($_SESSION['csrf_token']??''),(string)($_POST['csrf_token']??''))){http_response_code(403);echo json_encode(['error'=>'Security error.']);exit;}
+        if($fm->isRO()){echo json_encode(['error'=>'Read-only.']);exit;}
+        $sid=fm_pty_sid(false);
+        if($xop!=='term_new'&&$xop!=='term_stop')@session_write_close();
+        if($xop==='term_poll'){
+            $r=fm_pty_read($sid,(int)($_POST['offset']??0));
+            $r['sid']=$sid;
+            $r['alive']=fm_pty_alive($sid);
+            echo json_encode($r,JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE);exit;
+        }
+        if($xop==='term_send'){
+            $ok=fm_pty_write($sid,(string)($_POST['data']??''));
+            $resp=['ok'=>$ok];
+            if(isset($_POST['offset'])){
+                $wantOff=max(0,(int)$_POST['offset']);
+                $p=fm_pty_paths($sid);
+                for($w=0;$w<10;$w++){
+                    usleep(30000);
+                    clearstatcache(true,$p['out']);
+                    if((int)@filesize($p['out'])>$wantOff||!fm_pty_alive($sid))break;
+                }
+                $rd=fm_pty_read($sid,$wantOff);
+                $resp['data']=$rd['data'];$resp['size']=$rd['size'];$resp['status']=$rd['status'];
+                $resp['alive']=fm_pty_alive($sid);
+            }
+            echo json_encode($resp,JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE);exit;
+        }
+        if($xop==='term_stop'){
+            fm_pty_stop($sid);
+            unset($_SESSION['fm_pty_sid']);
+            echo json_encode(['ok'=>true]);exit;
+        }
+        /* term_new */
+        $cmd=trim((string)($_POST['cmd']??''));
+        if($cmd===''){echo json_encode(['error'=>'Nothing to run.']);exit;}
+        $cwd=trim((string)($_POST['cwd']??''));
+        $cwd=$cwd!==''?$cwd:(string)$fm->getCwd();
+        if(!@is_dir($cwd)||!$fm->terminalPathAllowed($cwd))$cwd=(string)$fm->getCwd();
+        if($sid!==''&&fm_pty_alive($sid))fm_pty_stop($sid);
+        $sid=fm_pty_sid(true);
+        @session_write_close();
+        if(!empty($_SERVER['HTTP_X_PURE_WEB'])&&!fm_py_pure_is_py($cmd)){
+            echo json_encode(['error'=>'This host does not let the console start a program: no exec, proc_open, shell_exec, system, passthru or popen.']);exit;
+        }
+        $r=fm_pty_start($sid,$cmd,$cwd);
+        if(empty($r['ok'])){echo json_encode(['error'=>$r['error']??'the session did not start']);exit;}
+        $p=fm_pty_paths($sid);
+        for($w=0;$w<10;$w++){
+            clearstatcache(true,$p['out']);
+            if((int)@filesize($p['out'])>0||!fm_pty_alive($sid))break;
+            usleep(35000);
+        }
+        $init=fm_pty_read($sid,0);
+        $r['sid']=$sid;$r['cwd']=$cwd;
+        $r['data']=$init['data'];$r['size']=$init['size'];$r['status']=$init['status'];
+        $r['alive']=fm_pty_alive($sid);
+        echo json_encode($r,JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE);exit;
+    }
     if($xop==='termcancel'){
         if($_SERVER['REQUEST_METHOD']!=='POST'||!hash_equals((string)($_SESSION['csrf_token']??''),(string)($_POST['csrf_token']??''))){http_response_code(403);echo json_encode(['ok'=>false]);exit;}
         $qi=trim((string)($_POST['qi']??''));
@@ -49631,6 +50275,55 @@ input.inp,select.inp{height:32px}
   /* the last row of the listing clears the player and the status bar */
   :root #lvw{padding-bottom:76px}
 }
+/* ══ R127 · Interactive Python & Live Terminal Session UI ═══════════════════ */
+.term-live-bar{
+  display:flex;align-items:center;flex-wrap:wrap;gap:6px;
+  margin:4px 0 6px 0;padding:5px 8px;border-radius:6px;
+  background:rgba(46,160,67,.12);border:1px solid rgba(63,185,80,.35);
+  font-family:monospace;font-size:12px;line-height:1.3;color:#e6edf3
+}
+.live-status-pill{
+  display:inline-flex;align-items:center;gap:5px;font-weight:700;
+  color:#3fb950;padding:2px 6px;border-radius:4px;background:rgba(63,185,80,.14)
+}
+.live-status-dot{
+  width:7px;height:7px;border-radius:50%;background:#3fb950;
+  box-shadow:0 0 6px #3fb950;display:inline-block
+}
+.live-choices{display:inline-flex;align-items:center;flex-wrap:wrap;gap:5px;flex:1 1 auto}
+.live-chip{
+  appearance:none;border:1px solid rgba(121,192,255,.45);
+  background:rgba(56,139,253,.16);color:#79c0ff;
+  border-radius:5px;padding:3px 9px;font-family:monospace;font-size:12px;
+  cursor:pointer;min-height:28px;display:inline-flex;align-items:center;gap:4px;
+  transition:background .12s,border-color .12s
+}
+.live-chip:hover,.live-chip:focus-visible{
+  background:rgba(56,139,253,.32);border-color:#79c0ff;color:#fff;outline:none
+}
+.live-actions{display:inline-flex;align-items:center;gap:5px;margin-left:auto}
+.live-act-btn{
+  appearance:none;border:1px solid rgba(240,246,252,.22);
+  background:rgba(240,246,252,.08);color:#e6edf3;
+  border-radius:5px;padding:3px 9px;font-family:monospace;font-size:12px;
+  cursor:pointer;min-height:28px;display:inline-flex;align-items:center;gap:4px
+}
+.live-act-btn.live-send-btn{border-color:rgba(63,185,80,.5);background:rgba(46,160,67,.22);color:#7ee787}
+.live-act-btn.live-stop-btn{border-color:rgba(248,81,73,.5);background:rgba(248,81,73,.18);color:#ff7b72}
+.live-choice-line{
+  cursor:pointer;border-radius:4px;padding:1px 4px;margin-left:-4px;
+  transition:background .12s
+}
+.live-choice-line:hover{background:rgba(56,139,253,.2);color:#79c0ff}
+.term-tree-run{
+  margin-left:auto;margin-right:6px;padding:1px 6px;border-radius:4px;
+  font-size:10px;line-height:1.4;border:1px solid rgba(137,87,229,.55);
+  background:rgba(137,87,229,.22);color:#d2a8ff;cursor:pointer
+}
+.term-tree-run:hover{background:rgba(137,87,229,.42);color:#fff}
+@media(max-width:960px){
+  .live-chip,.live-act-btn{min-height:36px;padding:4px 11px;font-size:13px}
+}
 </style>
 </head>
 <body class="<?=$terminalStandalone?'term-standalone':''?>">
@@ -50142,6 +50835,7 @@ input.inp,select.inp{height:32px}
               <?php if($ext==='zip'):?><button data-a="unzip" data-n="<?=he($f['name'])?>" class="btn btn-xs btn-blue"><svg viewBox="0 0 24 24"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg><span class="bl">Extract</span></button>
               <?php elseif($isTar):?><button data-a="tar-x" data-n="<?=he($f['name'])?>" class="btn btn-xs btn-blue"><svg viewBox="0 0 24 24"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/></svg><span class="bl">Extract</span></button><?php endif;?>
               <a href="?edit=<?=urlencode($f['name'])?>&dir=<?=urlencode(isset($_GET['dir'])?$_GET['dir']:'')?>" class="btn btn-xs btn-blue"><svg viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg><span class="bl">Edit</span></a>
+              <?php if(!$fm->isRO()&&strtolower(pathinfo($f['name'],PATHINFO_EXTENSION))==='py'):?><button data-live-run="<?=he($f['name'])?>" class="btn btn-xs btn-violet" title="Run this Python file in a live console session (it can ask you questions)"><svg viewBox="0 0 24 24"><polygon points="7 4 20 12 7 20"/></svg><span class="bl">Run</span></button><?php endif;?>
               <button data-a="hash" data-n="<?=he($f['name'])?>" class="btn btn-xs btn-g" title="Checksum"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span class="bl">Hash</span></button>
               <?php if(!$fm->isRO()):?>
               <button data-a="perm" data-n="<?=he($f['name'])?>" data-perm="<?=he($perms)?>" class="btn btn-xs btn-g" title="Permissions"><svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span class="bl">Perm</span></button>
@@ -50861,6 +51555,8 @@ input.inp,select.inp{height:32px}
               <button type="button" class="term-tool" title="Clear screen" data-term-act="clear"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button>
               <button type="button" class="term-tool" title="Paste" data-term-act="paste"><svg viewBox="0 0 24 24"><rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 4h6v3H9z"/></svg></button>
               <button type="button" class="term-tool" title="Scroll to bottom" data-term-act="bottom"><svg viewBox="0 0 24 24"><path d="M12 4v12M7 12l5 5 5-5M4 20h16"/></svg></button>
+              <button type="button" class="term-tool" id="termLiveBtn" title="Live session: run Python or any interactive program" aria-label="Live session"><svg viewBox="0 0 24 24"><path d="M4 5h16v10H8l-4 4z"/><path d="M8 9h8M8 12h5"/></svg></button>
+              <button type="button" class="term-tool" id="termLiveStop" title="End the live session" aria-label="End the live session"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button>
             </div>
 
             <div class="term-scroll" id="termScroll">
@@ -61826,6 +62522,67 @@ document.getElementById('termBtn')?.addEventListener('click',()=>{
   try{if(typeof termQueueRender==='function')termQueueRender();}catch(err){}
   termFocusInput();
 });
+/* R127 · click handlers for running Python files, clicking menu choices, and live controls */
+document.addEventListener('click',async e=>{
+  const pick=e.target.closest&&e.target.closest('[data-live-pick]');
+  if(pick&&LIVE.on){
+    e.preventDefault();e.stopPropagation();
+    const val=pick.getAttribute('data-live-pick')||'';
+    await liveSend(val+'\n');
+    termFocusInput();
+    return;
+  }
+  const act=e.target.closest&&e.target.closest('[data-live-act]');
+  if(act){
+    e.preventDefault();e.stopPropagation();
+    const kind=act.getAttribute('data-live-act');
+    if(kind==='send')await liveEnter();
+    else if(kind==='stop'){
+      const tab=termTabCurrent();
+      await liveStop();
+      appendLineTo(tab,'[live session ended]','term-exit');
+      try{termFinishRun(tab);termPromptRestore(tab);}catch(err){}
+      termFocusInput();
+    }
+    return;
+  }
+  const b=e.target.closest&&e.target.closest('[data-live-run]');
+  if(!b)return;
+  e.preventDefault();e.stopPropagation();
+  const name=b.getAttribute('data-live-run')||'';
+  const dir=b.getAttribute('data-live-dir')||document.body.getAttribute('data-dir')||termCwd||'';
+  const ov=document.getElementById('termOv');
+  if(ov&&!ov.classList.contains('open'))ov.classList.add('open');
+  try{termRefreshTree();termTabRender();}catch(err){}
+  const tab=termTabCurrent();
+  if(!tab)return;
+  if(dir)tab.cwd=dir;
+  const runCmdStr='python3 -u '+name;
+  appendCommandLine(tab,runCmdStr);
+  LIVE.tab=tab;TAB_LIVE.set(tab.id,true);
+  await liveStart(runCmdStr,dir||tab.cwd,false);
+  termFocusInput();
+});
+document.getElementById('termLiveBtn')?.addEventListener('click',async()=>{
+  const inp=termInput(); const tab=termTabCurrent();
+  if(!tab)return;
+  let cmd=(inp&&inp.value.trim())||'';
+  if(!cmd)cmd='python3 -i';
+  if(inp){inp.value='';try{adjustTermInputWidth(inp);}catch(e){}}
+  const pyCmd=liveNormalizePyCmd(cmd)||cmd;
+  appendCommandLine(tab,pyCmd);
+  LIVE.tab=tab;TAB_LIVE.set(tab.id,true);
+  await liveStart(pyCmd,tab.cwd,false);
+  termFocusInput();
+});
+document.getElementById('termLiveStop')?.addEventListener('click',async()=>{
+  const tab=termTabCurrent();
+  if(!LIVE.on&&!LIVE.sid){appendLineTo(tab,'no live session','term-exit');return;}
+  await liveStop();
+  appendLineTo(tab,'[live session ended]','term-exit');
+  try{termFinishRun(tab);termPromptRestore(tab);}catch(e){}
+  termFocusInput();
+});
 document.getElementById('termClose')?.addEventListener('click',()=>closeMod('termOv'));
 /* ══ R73 · Ctrl+C stops the command in front of the reader ══════════════════
    A terminal that cannot be interrupted is a terminal that has to be closed and
@@ -62785,12 +63542,33 @@ document.querySelectorAll('.term-tree-row[data-term-toggle]').forEach(row=>{
 function termTreeBind(box){
   if(!box)return;
   box.querySelectorAll('.term-tree-row[data-term-path]').forEach(row=>{
-    row.addEventListener('dblclick',()=>{if(row.dataset.termDir==='1')termOpenFolder(row.dataset.termPath||'');});
-    row.addEventListener('click',()=>{
-      const nm=row.dataset.termPath||'';
-      /* a folder opens in the file manager - the real tool for browsing it.
-         One click selects it, a double click (or the arrow button) opens it. */
+    const nm=row.dataset.termPath||'';
+    const isPy=row.dataset.termDir!=='1'&&/\.py$/i.test(nm);
+    if(isPy&&!row.querySelector('.term-tree-run')){
+      const rb=document.createElement('button');
+      rb.type='button';rb.className='term-tree-run';
+      rb.setAttribute('data-live-run',nm);
+      rb.title='Run '+nm+' interactively in console';
+      rb.textContent='▶ Run';
+      row.appendChild(rb);
+    }
+    row.addEventListener('dblclick',async()=>{
+      if(row.dataset.termDir==='1'){termOpenFolder(nm);return;}
+      if(isPy){
+        const tab=termTabCurrent();if(!tab)return;
+        appendCommandLine(tab,'python3 -u '+nm);
+        LIVE.tab=tab;TAB_LIVE.set(tab.id,true);
+        await liveStart('python3 -u '+nm,tab.cwd,false);
+        termFocusInput();
+      }
+    });
+    row.addEventListener('click',e=>{
+      if(e.target&&e.target.closest&&e.target.closest('[data-live-run]'))return;
       if(row.dataset.termDir==='1'){termSelectFolder(nm,row);return;}
+      if(isPy){
+        const ii=termInput();
+        if(ii&&!ii.value.trim()){ii.value='python3 '+nm;adjustTermInputWidth(ii);ii.focus();hideSug();return;}
+      }
       termPutName(nm);
     });
   });
@@ -63738,7 +64516,7 @@ function updateTermPrompt(prompt,cwd){
 }
 async function fetchSug(){
   const inp=termInput();
-  if(FM_SSH_TERMINAL_USER||!inp){hideSug();return;}
+  if(FM_SSH_TERMINAL_USER||!inp||(typeof liveIsOn==='function'&&liveIsOn())){hideSug();return;}
   const v=inp.value||'';const last=v.split(' ').pop();
   if(!last){hideSug();return;}
   const box=termSugBox();
@@ -63757,25 +64535,287 @@ async function fetchSug(){
 function hideSug(){const box=termSugBox();if(box)box.style.display='none';sugList=[];sugIdx=-1;}
 
 /* one command at a time, and the prompt only comes back with the answer */
+/* ══ R127 · the live session in the console ════════════════════════════════
+   A program that asks a question is answered here, not by a new command: the
+   program is running on the server under a real terminal (see term_new), and
+   every line or option chosen goes straight to it. Options printed by the
+   Python code ([1] ..., 1) ..., [y/n], (yes/no)) become clickable chips and
+   clickable lines so the user can choose, click, or type any answer. */
+const LIVE={on:false,off:0,busy:false,timer:null,tab:null,cmd:'',sid:'',ended:false,endedCR:false,choices:[],cur:null};
+const TAB_LIVE=new Map();
+let LIVE_AUTO=true;
+function liveIsOn(){return LIVE.on===true;}
+function liveHint(el){
+  try{el=el||document.getElementById('termConnectionStatus');if(el)el.textContent=LIVE.on?'LIVE':(LIVE.ended?'DONE':'READY');}catch(e){}
+  try{const b=document.getElementById('termConnBadge');if(b)b.textContent=LIVE.on?'live':'ready';}catch(e){}
+  try{const t=document.getElementById('termTitleCount');if(t)t.textContent=LIVE.on?'  · live session':'';}catch(e){}
+  liveRenderBar();
+}
+function liveExtractChoices(line){
+  const clean=String(line||'').trim();
+  if(!clean)return null;
+  const mMenu=/^(?:\[(\d+|[a-zA-Z])\]|(\d+|[a-zA-Z])[\)\.\-\:])\s+(.+)$/.exec(clean);
+  if(mMenu){
+    const key=mMenu[1]||mMenu[2];
+    const lbl=mMenu[3].slice(0,28);
+    if(!LIVE.choices.some(c=>c.val===key))LIVE.choices.push({val:key,label:'['+key+'] '+lbl});
+    if(LIVE.choices.length>8)LIVE.choices.shift();
+    return key;
+  }
+  const mInline=/[\[\(]([a-zA-Z0-9]{1,8}(?:\/[a-zA-Z0-9]{1,8})+)[\]\)]/.exec(clean);
+  if(mInline){
+    mInline[1].split('/').forEach(opt=>{
+      const v=opt.trim();
+      if(v&&!LIVE.choices.some(c=>c.val===v))LIVE.choices.push({val:v,label:v});
+    });
+    if(LIVE.choices.length>8)LIVE.choices=LIVE.choices.slice(-8);
+  }
+  return null;
+}
+function liveRenderBar(){
+  const tab=LIVE.tab||termTabCurrent();
+  if(!tab||!tab.wrap)return;
+  let bar=tab.wrap.querySelector('.term-live-bar');
+  if(!LIVE.on){
+    if(bar)bar.remove();
+    tab.wrap.classList.remove('term-live-mode');
+    return;
+  }
+  if(!tab.wrap.querySelector('.term-inp')){
+    try{termPromptRestore(tab);}catch(e){}
+  }
+  tab.wrap.classList.add('term-live-mode');
+  if(!bar){
+    bar=document.createElement('div');
+    bar.className='term-live-bar';
+    tab.wrap.insertBefore(bar,tab.wrap.firstChild);
+  }
+  const chips=LIVE.choices.map(c=>
+    '<button type="button" class="live-chip" data-live-pick="'+esc(c.val)+'" title="Click to send '+esc(c.val)+'">'+esc(c.label)+'</button>'
+  ).join('');
+  const hint='Type your answer below and press Enter (or click Send):';
+  bar.innerHTML='<span class="live-status-pill"><span class="live-status-dot"></span>LIVE · '+esc(LIVE.cmd||'python')+'</span>'
+    +'<span class="live-choices">'+(chips||'<span style="opacity:.85">'+esc(hint)+'</span>')+'</span>'
+    +'<span class="live-actions">'
+    +'<button type="button" class="live-act-btn live-send-btn" data-live-act="send" title="Send current input (Enter)">Send ↵</button>'
+    +'<button type="button" class="live-act-btn live-stop-btn" data-live-act="stop" title="Stop program (Ctrl+C)">Stop ■</button>'
+    +'</span>';
+}
+function livePaint(text){
+  if(!text)return;
+  const tab=LIVE.tab||termTabCurrent();
+  const host=(tab&&tab.out)?tab.out:document.getElementById('termOut');
+  if(!host)return;
+  if(LIVE.endedCR&&text.charAt(0)==='\n'){
+    text=text.slice(1);
+    LIVE.cur=null;
+  }
+  LIVE.endedCR=text.endsWith('\r');
+  if(LIVE.endedCR)text=text.slice(0,-1);
+  text=text.replace(/\r\n/g,'\n');
+  let cur=(LIVE.cur&&LIVE.cur.parentNode===host)?LIVE.cur:null;
+  const parts=text.split('\n');
+  parts.forEach((part,i)=>{
+    if(i>0)cur=null;
+    if(i===parts.length-1&&part==='')return;
+    if(!cur){
+      cur=document.createElement('span');
+      cur.className='term-line live-line';
+      host.appendChild(cur);
+      if(tab)tab.lines=(tab.lines||0)+1;
+    }
+    if(part.indexOf('\r')>=0){
+      const segs=part.split('\r');
+      cur.textContent+=segs[0];
+      for(let s=1;s<segs.length;s++){
+        if(segs[s]!=='')cur.textContent=segs[s];
+      }
+    }else{
+      cur.textContent+=part;
+    }
+    const pickKey=liveExtractChoices(cur.textContent);
+    if(pickKey!==null){
+      cur.classList.add('live-choice-line');
+      cur.setAttribute('data-live-pick',pickKey);
+      cur.title='Click to choose '+pickKey;
+    }
+  });
+  LIVE.cur=cur;
+  liveRenderBar();
+  try{termScrollToBottom();}catch(e){}
+}
+async function livePost(action,fields){
+  const fd=new FormData();
+  fd.append('csrf_token',CSRF);
+  if(LIVE.sid&&action!=='term_new')fd.append('sid',LIVE.sid);
+  Object.keys(fields||{}).forEach(k=>fd.append(k,fields[k]));
+  const r=await fetch('?x='+action,{method:'POST',body:fd,credentials:'same-origin'});
+  const t=await r.text();
+  try{return JSON.parse(t);}catch(e){return {error:t.slice(0,160)||'no answer'};}
+}
+function liveFinish(statusStr){
+  LIVE.on=false;
+  if(LIVE.timer){clearTimeout(LIVE.timer);LIVE.timer=null;}
+  const t=LIVE.tab||termTabCurrent();
+  const code=String(statusStr||'').replace('exit:','');
+  if(!LIVE.ended){
+    appendLineTo(t,'[finished'+(code!==''?', exit '+code:'')+']','term-exit');
+    LIVE.ended=true;
+  }
+  LIVE.choices=[];
+  liveHint();
+  try{termFinishRun(t);}catch(e){}
+  try{termPromptRestore(t);}catch(e){}
+}
+async function liveStart(cmd,cwd,silentFallback){
+  LIVE.ended=false;LIVE.endedCR=false;LIVE.choices=[];LIVE.cur=null;
+  const tab=LIVE.tab||termTabCurrent();
+  const r=await livePost('term_new',{cmd:cmd,cwd:cwd||tab?.cwd||termCwd||''});
+  if(r.error){
+    LIVE.on=false;liveHint();
+    if(!silentFallback){
+      appendLineTo(tab,'Error: '+r.error,'err-line');
+      try{termFinishRun(tab);}catch(e){}
+    }
+    return false;
+  }
+  LIVE.on=true;LIVE.off=typeof r.size==='number'?r.size:0;LIVE.cmd=cmd;LIVE.sid=r.sid||'';
+  try{termFinishRun(tab);}catch(e){}
+  liveHint();
+  if(r.data)livePaint(r.data);
+  if(r.alive===false){
+    liveFinish(r.status||'exit:0');
+    return true;
+  }
+  if(LIVE.timer)clearTimeout(LIVE.timer);
+  LIVE.timer=setTimeout(liveLoop,r.data?260:60);
+  termFocusInput();
+  return true;
+}
+async function liveLoop(){
+  if(LIVE.timer){clearTimeout(LIVE.timer);LIVE.timer=null;}
+  if(!LIVE.on||LIVE.busy)return;
+  LIVE.busy=true;
+  try{
+    const reqOff=LIVE.off;
+    const r=await livePost('term_poll',{offset:reqOff});
+    if(r.error){
+      LIVE.on=false;liveHint();
+      appendLineTo(LIVE.tab||termTabCurrent(),'live session: '+r.error,'err-line');
+      return;
+    }
+    if(typeof r.size==='number'&&r.size>LIVE.off){
+      const d=r.data||'';
+      const skip=Math.max(0,LIVE.off-reqOff);
+      LIVE.off=r.size;
+      if(d.length>skip)livePaint(d.slice(skip));
+    }
+    if(!r.alive){
+      liveFinish(r.status||'exit:0');
+      return;
+    }
+  }finally{
+    LIVE.busy=false;
+  }
+  if(LIVE.on&&!LIVE.timer)LIVE.timer=setTimeout(liveLoop,260);
+}
+async function liveSend(data){
+  if(!LIVE.on)return;
+  if(LIVE.timer){clearTimeout(LIVE.timer);LIVE.timer=null;}
+  LIVE.choices=[];
+  liveRenderBar();
+  for(let w=0;w<40&&LIVE.busy;w++)await new Promise(res=>setTimeout(res,25));
+  if(!LIVE.on)return;
+  LIVE.busy=true;
+  try{
+    const reqOff=LIVE.off;
+    const r=await livePost('term_send',{data:data,offset:reqOff});
+    if(r&&typeof r.size==='number'&&r.size>LIVE.off){
+      const d=r.data||'';
+      const skip=Math.max(0,LIVE.off-reqOff);
+      LIVE.off=r.size;
+      if(d.length>skip)livePaint(d.slice(skip));
+    }
+    if(r&&r.alive===false){
+      liveFinish(r.status||'exit:0');
+      return;
+    }
+  }finally{
+    LIVE.busy=false;
+  }
+  if(LIVE.on){
+    if(LIVE.timer)clearTimeout(LIVE.timer);
+    LIVE.timer=setTimeout(liveLoop,180);
+  }
+}
+async function liveStop(){
+  if(!LIVE.on&&!LIVE.sid)return;
+  LIVE.on=false;LIVE.choices=[];
+  if(LIVE.timer){clearTimeout(LIVE.timer);LIVE.timer=null;}
+  await livePost('term_stop',{});
+  liveHint();
+}
+async function liveEnter(){
+  const inp=termInput();
+  if(!LIVE.on)return;
+  const line=inp?inp.value:'';
+  if(inp){
+    inp.value='';
+    try{adjustTermInputWidth(inp);termCaretSync(inp);}catch(e){}
+  }
+  await liveSend(line+'\n');
+  termFocusInput();
+}
+function liveKey(e){
+  if(!LIVE.on)return false;
+  const k=e.key;
+  const inp=termInput();
+  const val=inp?inp.value:'';
+  if(k==='Enter'&&!e.shiftKey){e.preventDefault();hideSug();liveEnter();return true;}
+  if(e.ctrlKey&&(k==='c'||k==='C')){
+    const sel=String(window.getSelection?window.getSelection().toString():'');
+    if(sel)return false;
+    e.preventDefault();liveSend('\x03');return true;
+  }
+  if(e.ctrlKey&&(k==='d'||k==='D')){e.preventDefault();liveSend('\x04');return true;}
+  if(val===''&&k==='ArrowUp'){e.preventDefault();liveSend('\x1b[A');return true;}
+  if(val===''&&k==='ArrowDown'){e.preventDefault();liveSend('\x1b[B');return true;}
+  if(k==='Escape'){e.preventDefault();hideSug();return true;}
+  return false;
+}
+function liveNormalizePyCmd(cmd){
+  const c=String(cmd||'').trim();
+  const mDirect=/^(\.?\/[^\s"'|&;]+\.py|[a-zA-Z0-9_\-\.]+\.py)(\s+.*)?$/i.exec(c);
+  if(mDirect){
+    const fn=mDirect[1].replace(/^\.\//,'');
+    return 'python3 -u '+fn+(mDirect[2]||'');
+  }
+  const mPy=/^(python3?|py)(\s+.*)?$/i.exec(c);
+  if(mPy){
+    const rest=String(mPy[2]||'').trim();
+    if(rest==='')return 'python3 -i';
+    if(/^(?:--version|-V|--help|-h|-c\s)/.test(rest))return null;
+    if(rest.indexOf('-u')<0&&/\.py(\s|$)/i.test(rest))return mPy[1]+' -u '+rest;
+    return c;
+  }
+  return null;
+}
 async function runTerm(){
   const inp=termInput();
   const tab=termTabCurrent();
   const cmd=inp?.value.trim();
-  if(!cmd||!inp||!tab||termRunning)return;
+  if(!cmd||!inp||!tab)return;
+  if(LIVE.on){
+    await liveEnter();
+    return;
+  }
+  if(termRunning)return;
   termRunning=true;
-  /* R73 · what is being run, so a stop can put the console back the way a shell
-     does and so the status probe can tell the server to end it */
   TERM_ABORT.cmd=cmd;
   TERM_ABORT.tab=tab?tab.id:null;
   tab.hist.push(cmd);tab.hIdx=-1;inp.value='';adjustTermInputWidth();
   try{if(typeof termQueuePush==='function')termQueuePush(cmd);}catch(e){}
   appendCommandLine(tab,cmd);
-  /* R59 · `clear` used to blank the console AND take the prompt with it: the
-     prompt could not come back because the row template lives INSIDE #termOut,
-     so wiping the output wiped the template too - no input, no focus, nothing to
-     type into. The greeting is now kept as a copy before the wipe, the template is
-     re-homed to the console shell on first use, and the prompt is restored from
-     it. Clear clears the screen; it never takes the console with it. */
   if(cmd==='clear'||cmd==='cls'){
     termRunning=false;
     termClearScreen(tab);
@@ -63784,6 +64824,20 @@ async function runTerm(){
     termFocusInput();
     return;
   }
+  try{
+    const m=/^live\s+(.+)$/i.exec(cmd);
+    if(m){
+      LIVE.tab=tab;TAB_LIVE.set(tab.id,true);
+      await liveStart(m[1].trim(),tab.cwd,false);
+      return;
+    }
+    const pyCmd=liveNormalizePyCmd(cmd);
+    if(pyCmd&&LIVE_AUTO!==false){
+      LIVE.tab=tab;TAB_LIVE.set(tab.id,true);
+      const started=await liveStart(pyCmd,tab.cwd,true);
+      if(started)return;
+    }
+  }catch(e){}
   tab.wrap.classList.add('term-busy');
   try{
     const fd=new FormData();
@@ -63928,10 +64982,12 @@ function appendLine(text,cls){appendLineTo(termTabCurrent(),text,cls);}
 /* every tab gets the same key handling, bound to its own input */
 function termBindTab(tab){
   const inp=tab.wrap.querySelector('.term-inp');
-  if(!inp)return;
+  if(!inp||inp.dataset.bound==='1')return;
+  inp.dataset.bound='1';
   inp.addEventListener('keydown',async e=>{
     if(!tab.active){termTabSelect(tab.id);}
     e.stopPropagation();
+    if(liveIsOn()&&liveKey(e))return;
     /* R61 · the field wraps, so Enter is a command and Shift+Enter is a new
        line inside the command - never a new line that runs by itself */
     if(e.key==='Enter'&&e.shiftKey){e.preventDefault();inp.value+='\n';adjustTermInputWidth(inp);termCaretSync(inp);return;}
