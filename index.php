@@ -2070,9 +2070,372 @@ function fm_agent_delete_thread($id){
 function fm_agent_clear_all_threads(){
     $old=fm_agent_config_store_load();$fresh=fm_agent_empty_store();
     $fresh['revoked']=array_values(array_unique(array_merge($old['revoked']??[],array_keys($old['threads']??[]))));
+    if(isset($old['provider_settings']))$fresh['provider_settings']=$old['provider_settings'];
     $history=['version'=>2,'threads'=>[$fresh['active_thread_id']=>[]]];
     if(!fm_agent_config_store_save($fresh))return false;
     return fm_agent_history_store_save($history);
+}
+function fm_agent_provider_catalog(){
+    return [
+        'deepseek'=>[
+            'label'=>'DeepSeek API',
+            'base_url'=>'https://api.deepseek.com',
+            'default_model'=>'deepseek-chat',
+            'models'=>[
+                ['id'=>'deepseek-chat','label'=>'DeepSeek-V3 (deepseek-chat · Chat & Coding)'],
+                ['id'=>'deepseek-reasoner','label'=>'DeepSeek-R1 (deepseek-reasoner · Deep Thinking)'],
+                ['id'=>'deepseek-coder','label'=>'DeepSeek-Coder (deepseek-coder · Code Specialist)'],
+                ['id'=>'deepseek-v3','label'=>'DeepSeek-V3 (Alias -> deepseek-chat)'],
+                ['id'=>'deepseek-r1','label'=>'DeepSeek-R1 (Alias -> deepseek-reasoner)'],
+            ]
+        ],
+        'manual'=>[
+            'label'=>'Manual Mode (No API · Copy & Paste)',
+            'base_url'=>'',
+            'default_model'=>'manual-bridge',
+            'models'=>[
+                ['id'=>'manual-bridge','label'=>'Manual Copy/Paste Bridge (بدون API · أي ذكاء اصطناعي)']
+            ]
+        ],
+        'builtin'=>[
+            'label'=>'Built-in Assistant API',
+            'base_url'=>FM_AGENT_API_URL,
+            'default_model'=>'default',
+            'models'=>[
+                ['id'=>'default','label'=>'Built-in Assistant Model']
+            ]
+        ],
+        'openai'=>[
+            'label'=>'OpenAI / OpenRouter / Custom API',
+            'base_url'=>'https://api.openai.com/v1',
+            'default_model'=>'gpt-4o',
+            'models'=>[
+                ['id'=>'gpt-4o','label'=>'GPT-4o'],
+                ['id'=>'gpt-4.1','label'=>'GPT-4.1'],
+                ['id'=>'gpt-4o-mini','label'=>'GPT-4o mini'],
+                ['id'=>'o3-mini','label'=>'o3-mini (Reasoning)'],
+            ]
+        ],
+        'gemini'=>[
+            'label'=>'Google Gemini API',
+            'base_url'=>'https://generativelanguage.googleapis.com/v1beta',
+            'default_model'=>'gemini-2.5-flash',
+            'models'=>[
+                ['id'=>'gemini-2.5-flash','label'=>'Gemini 2.5 Flash'],
+                ['id'=>'gemini-2.5-pro','label'=>'Gemini 2.5 Pro'],
+                ['id'=>'gemini-2.0-flash','label'=>'Gemini 2.0 Flash'],
+                ['id'=>'gemini-1.5-pro','label'=>'Gemini 1.5 Pro'],
+            ]
+        ],
+    ];
+}
+function fm_agent_provider_settings($store=null){
+    $store=is_array($store)?$store:fm_agent_config_store_load();
+    $cat=fm_agent_provider_catalog();
+    $raw=is_array($store['provider_settings']??null)?$store['provider_settings']:[];
+    $prov=strtolower(trim((string)($raw['provider']??'builtin')));
+    if(!isset($cat[$prov]))$prov='builtin';
+    $def=$cat[$prov];
+    $model=trim((string)($raw['model']??''));
+    if($model==='')$model=$def['default_model'];
+    $baseUrls=is_array($raw['base_urls']??null)?$raw['base_urls']:[];
+    $baseUrl=trim((string)($baseUrls[$prov]??($raw['base_url']??'')));
+    if($baseUrl==='')$baseUrl=$def['base_url'];
+    $keys=is_array($raw['keys']??null)?$raw['keys']:[];
+    $apiKey=trim((string)($keys[$prov]??($raw['api_key']??'')));
+    $masked=$apiKey!==''?(strlen($apiKey)>8?(substr($apiKey,0,4).'••••'.substr($apiKey,-4)):'••••••••'):'';
+    return [
+        'provider'=>$prov,
+        'provider_label'=>$def['label'],
+        'model'=>$model,
+        'base_url'=>$baseUrl,
+        'base_urls'=>$baseUrls,
+        'api_key'=>$apiKey,
+        'has_key'=>$apiKey!=='',
+        'masked_key'=>$masked,
+        'keys'=>$keys,
+        'catalog'=>$cat,
+    ];
+}
+function fm_agent_public_provider_settings($ps=null){
+    $ps=is_array($ps)?$ps:fm_agent_provider_settings();
+    $keyStates=[];
+    foreach($ps['catalog'] as $k=>$info){
+        $kv=trim((string)($ps['keys'][$k]??''));
+        $keyStates[$k]=[
+            'has_key'=>$kv!=='',
+            'masked_key'=>$kv!==''?(strlen($kv)>8?(substr($kv,0,4).'••••'.substr($kv,-4)):'••••••••'):'',
+            'base_url'=>trim((string)($ps['base_urls'][$k]??''))?:$info['base_url']
+        ];
+    }
+    return [
+        'provider'=>$ps['provider'],
+        'provider_label'=>$ps['provider_label'],
+        'model'=>$ps['model'],
+        'base_url'=>$ps['base_url'],
+        'has_key'=>$ps['has_key'],
+        'masked_key'=>$ps['masked_key'],
+        'provider_states'=>$keyStates,
+        'catalog'=>$ps['catalog'],
+    ];
+}
+function fm_agent_save_provider_settings($input){
+    $store=fm_agent_config_store_load();
+    $cur=fm_agent_provider_settings($store);
+    $cat=fm_agent_provider_catalog();
+    $prov=strtolower(trim((string)($input['provider']??$cur['provider'])));
+    if(!isset($cat[$prov]))$prov='builtin';
+    $def=$cat[$prov];
+    $model=trim((string)($input['model']??''));
+    if($model==='')$model=$def['default_model'];
+    $baseUrls=$cur['base_urls'];
+    $baseUrl=trim((string)($input['base_url']??''));
+    if($baseUrl==='')$baseUrl=$def['base_url'];
+    $baseUrls[$prov]=$baseUrl;
+    $keys=$cur['keys'];
+    if(array_key_exists('api_key',$input)){
+        $k=trim((string)$input['api_key']);
+        if($k==='__CLEAR__')unset($keys[$prov]);
+        elseif($k!==''&&strpos($k,'••••')===false)$keys[$prov]=$k;
+    }
+    $store['provider_settings']=[
+        'provider'=>$prov,
+        'model'=>$model,
+        'base_url'=>$baseUrl,
+        'base_urls'=>$baseUrls,
+        'keys'=>$keys,
+        'updated_at'=>time()
+    ];
+    return fm_agent_config_store_save($store);
+}
+function fm_agent_http_json($url,$method,$headers,$bodyStr,$timeoutSeconds,&$httpCode=0,&$curlErr=''){
+    $httpCode=0;$curlErr='';
+    if(function_exists('curl_init')){
+        $ch=curl_init($url);
+        $opts=[
+            CURLOPT_RETURNTRANSFER=>true,
+            CURLOPT_FOLLOWLOCATION=>true,
+            CURLOPT_MAXREDIRS=>3,
+            CURLOPT_CONNECTTIMEOUT=>12,
+            CURLOPT_TIMEOUT=>$timeoutSeconds,
+            CURLOPT_SSL_VERIFYPEER=>true,
+            CURLOPT_CUSTOMREQUEST=>$method,
+            CURLOPT_HTTPHEADER=>$headers,
+        ];
+        if($method==='POST')$opts[CURLOPT_POSTFIELDS]=$bodyStr;
+        curl_setopt_array($ch,$opts);
+        $resp=curl_exec($ch);
+        $httpCode=(int)curl_getinfo($ch,CURLINFO_HTTP_CODE);
+        $curlErr=curl_error($ch);
+        curl_close($ch);
+        return is_string($resp)?$resp:false;
+    }
+    $hdr=implode("\r\n",$headers)."\r\n";
+    $httpOpts=['method'=>$method,'timeout'=>$timeoutSeconds,'ignore_errors'=>true,'header'=>$hdr];
+    if($method==='POST')$httpOpts['content']=$bodyStr;
+    $ctx=stream_context_create(['http'=>$httpOpts,'https'=>$httpOpts]);
+    $resp=@file_get_contents($url,false,$ctx);
+    foreach(($http_response_header??[]) as $h){
+        if(preg_match('/^HTTP\/\S+\s+(\d+)/i',$h,$hm))$httpCode=(int)$hm[1];
+    }
+    return is_string($resp)?$resp:false;
+}
+function fm_agent_build_chat_messages($prompt,$threadId=null,$forReasoner=false){
+    $sys=fm_agent_system_prompt(fm_agent_runtime_context());
+    $msgs=[['role'=>'system','content'=>$sys]];
+    $hist=fm_agent_load($threadId);
+    $slice=array_slice(is_array($hist)?$hist:[],-14);
+    $lastRole='system';
+    foreach($slice as $m){
+        if(!empty($m['error']))continue;
+        $r=($m['role']??'')==='assistant'?'assistant':'user';
+        $c=trim(fm_agent_strip_thinking_blocks((string)($m['content']??'')));
+        if($c==='')continue;
+        if($forReasoner&&$r===$lastRole){
+            $msgs[count($msgs)-1]['content'].="\n\n".$c;
+            continue;
+        }
+        $msgs[]=['role'=>$r,'content'=>$c];
+        $lastRole=$r;
+    }
+    if($lastRole==='user'&&count($msgs)>1){
+        $lastContent=trim((string)$msgs[count($msgs)-1]['content']);
+        if($lastContent!==''&&strpos($prompt,$lastContent)!==false)array_pop($msgs);
+        elseif($forReasoner){
+            $msgs[count($msgs)-1]['content'].="\n\n".$prompt;
+            return $msgs;
+        }
+    }
+    $msgs[]=['role'=>'user','content'=>$prompt];
+    return $msgs;
+}
+function fm_agent_resolve_chat_endpoint($prov,$baseUrl){
+    $u=rtrim(trim((string)$baseUrl),'/');
+    if($u==='')$u=$prov==='deepseek'?'https://api.deepseek.com':'https://api.openai.com/v1';
+    if(preg_match('/\/chat\/completions$/i',$u))return $u;
+    if($prov==='deepseek'&&!preg_match('/\/v\d+$/i',$u))return $u.'/chat/completions';
+    if(!preg_match('/\/v\d+$/i',$u))$u.='/v1';
+    return $u.'/chat/completions';
+}
+function fm_agent_call_openai_compat($prompt,$ps,&$error=null,$timeoutSeconds=90){
+    $prov=$ps['provider'];
+    $apiKey=$ps['api_key'];
+    if($apiKey===''){
+        $error='Please enter your '.$ps['provider_label'].' API key in the Assistant Agent settings.';
+        return false;
+    }
+    $model=$ps['model'];
+    if($prov==='deepseek'){
+        if(strtolower($model)==='deepseek-v3')$model='deepseek-chat';
+        elseif(strtolower($model)==='deepseek-r1')$model='deepseek-reasoner';
+    }
+    $isReasoner=(stripos($model,'reasoner')!==false||stripos($model,'r1')!==false||stripos($model,'o1')===0||stripos($model,'o3')===0);
+    $url=fm_agent_resolve_chat_endpoint($prov,$ps['base_url']);
+    $msgs=fm_agent_build_chat_messages($prompt,null,$isReasoner);
+    $req=['model'=>$model,'messages'=>$msgs,'stream'=>false];
+    if(!$isReasoner)$req['temperature']=0.2;
+    if($prov==='deepseek')$req['max_tokens']=$isReasoner?8192:4096;
+    $bodyStr=(string)@json_encode($req,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+    $headers=[
+        'Content-Type: application/json',
+        'Accept: application/json',
+        'Authorization: Bearer '.$apiKey,
+        'User-Agent: MarshalFM-Assistant-Agent/2.0'
+    ];
+    $code=0;$curlErr='';
+    $raw=fm_agent_http_json($url,'POST',$headers,$bodyStr,$timeoutSeconds,$code,$curlErr);
+    if($raw===false||$code<200||$code>=400){
+        $j=@json_decode((string)$raw,true);
+        $apiMsg=trim((string)($j['error']['message']??($j['message']??'')));
+        $error=$apiMsg!==''?($ps['provider_label'].': '.$apiMsg):($curlErr?:($ps['provider_label'].' returned HTTP '.$code));
+        return false;
+    }
+    $j=@json_decode($raw,true);
+    $msg=$j['choices'][0]['message']??[];
+    $content=trim((string)($msg['content']??''));
+    $reasoning=trim((string)($msg['reasoning_content']??($msg['reasoning']??'')));
+    if($content===''&&$reasoning!=='')$content=$reasoning;
+    if($content===''){
+        $error=$ps['provider_label'].' returned an empty message.';
+        return false;
+    }
+    if($reasoning!==''&&stripos($content,'FM_THINKING_START')===false){
+        $content="FM_THINKING_START\n".$reasoning."\nFM_THINKING_END\n".$content;
+    }
+    return $content;
+}
+function fm_agent_call_gemini($prompt,$ps,&$error=null,$timeoutSeconds=90){
+    $apiKey=$ps['api_key'];
+    if($apiKey===''){
+        $error='Please enter your Google Gemini API key in the Assistant Agent settings.';
+        return false;
+    }
+    $model=trim($ps['model'])?:'gemini-2.5-flash';
+    $base=rtrim(trim($ps['base_url'])?:'https://generativelanguage.googleapis.com/v1beta','/');
+    $url=$base.'/models/'.rawurlencode($model).':generateContent?key='.rawurlencode($apiKey);
+    $sys=fm_agent_system_prompt(fm_agent_runtime_context());
+    $req=[
+        'systemInstruction'=>['parts'=>[['text'=>$sys]]],
+        'contents'=>[['role'=>'user','parts'=>[['text'=>$prompt]]]],
+        'generationConfig'=>['temperature'=>0.2]
+    ];
+    $bodyStr=(string)@json_encode($req,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+    $headers=['Content-Type: application/json','Accept: application/json'];
+    $code=0;$curlErr='';
+    $raw=fm_agent_http_json($url,'POST',$headers,$bodyStr,$timeoutSeconds,$code,$curlErr);
+    if($raw===false||$code<200||$code>=400){
+        $j=@json_decode((string)$raw,true);
+        $apiMsg=trim((string)($j['error']['message']??''));
+        $error=$apiMsg!==''?('Gemini API: '.$apiMsg):($curlErr?:('Gemini API returned HTTP '.$code));
+        return false;
+    }
+    $j=@json_decode($raw,true);
+    $parts=$j['candidates'][0]['content']['parts']??[];
+    $texts=[];
+    foreach((array)$parts as $pt){
+        if(isset($pt['text']))$texts[]=(string)$pt['text'];
+    }
+    $reply=trim(implode("\n",$texts));
+    if($reply===''){
+        $error='Gemini API returned an empty response.';
+        return false;
+    }
+    return $reply;
+}
+function fm_agent_fetch_provider_models($ps,&$error=null){
+    $prov=$ps['provider'];
+    $cat=fm_agent_provider_catalog();
+    $baseList=$cat[$prov]['models']??[];
+    if($prov!=='deepseek'&&$prov!=='openai')return $baseList;
+    if($ps['api_key']===''){
+        $error='Enter your API key first to fetch live models.';
+        return $baseList;
+    }
+    $u=rtrim(trim((string)$ps['base_url']),'/');
+    if($u==='')$u=$prov==='deepseek'?'https://api.deepseek.com':'https://api.openai.com/v1';
+    $u=preg_replace('/\/chat\/completions$/i','',$u);
+    $modelsUrl=preg_match('/\/models$/i',$u)?$u:($u.'/models');
+    $headers=['Accept: application/json','Authorization: Bearer '.$ps['api_key']];
+    $code=0;$curlErr='';
+    $raw=fm_agent_http_json($modelsUrl,'GET',$headers,'',20,$code,$curlErr);
+    if($raw===false||$code<200||$code>=400){
+        $j=@json_decode((string)$raw,true);
+        $apiMsg=trim((string)($j['error']['message']??''));
+        $error=$apiMsg!==''?$apiMsg:($curlErr?:('HTTP '.$code));
+        return $baseList;
+    }
+    $j=@json_decode($raw,true);
+    $seen=[];$merged=[];
+    foreach($baseList as $m){$seen[$m['id']]=true;$merged[]=$m;}
+    foreach((array)($j['data']??[]) as $item){
+        $id=trim((string)($item['id']??''));
+        if($id!==''&&empty($seen[$id])){
+            $seen[$id]=true;
+            $merged[]=['id'=>$id,'label'=>$id.' (Live API)'];
+        }
+    }
+    return $merged;
+}
+function fm_agent_build_manual_prompt($innerPrompt,$cwd,$threadId=null,$isContinuation=false){
+    $sys=fm_agent_system_prompt(fm_agent_runtime_context());
+    $entries=@scandir($cwd);
+    $filesList=[];
+    if(is_array($entries)){
+        foreach($entries as $e){
+            if($e==='.'||$e==='..')continue;
+            $filesList[]=$e.(@is_dir($cwd.'/'.$e)?'/':'');
+            if(count($filesList)>=60)break;
+        }
+    }
+    $hist=fm_agent_load($threadId);
+    $histLines=[];
+    $slice=array_slice(is_array($hist)?$hist:[],-8);
+    foreach($slice as $m){
+        if(!empty($m['error']))continue;
+        $r=strtoupper((string)($m['role']??'USER'));
+        $c=trim(fm_agent_strip_thinking_blocks((string)($m['content']??'')));
+        if($c!=='')$histLines[]="[".$r."]:\n".$c;
+    }
+    $out="=== SYSTEM PROMPT & PROTOCOL INSTRUCTIONS ===\n"
+        .$sys."\n\n"
+        ."=== WORKSPACE SNAPSHOT ===\n"
+        ."Current Directory: ".$cwd."\n"
+        ."Files in Current Directory: ".($filesList?implode(', ',$filesList):'(empty)')."\n\n";
+    if($histLines){
+        $out.="=== CONVERSATION HISTORY ===\n".implode("\n\n",$histLines)."\n\n";
+    }
+    $out.="=== ".($isContinuation?"LIVE COMMAND EXECUTION RESULT (CONTINUE FROM HERE)":"CURRENT USER REQUEST")." ===\n"
+        .$innerPrompt."\n\n"
+        ."=== RESPONSE FORMAT REMINDER ===\n"
+        ."- Put your explanation for the user in normal Markdown (in the user's language).\n"
+        ."- If you need to execute a shell command or file action on the server, emit ONE action block on standalone lines outside code fences:\n"
+        ."<<<FM_ACTION>>>\n"
+        ."{\"type\":\"terminal\",\"description\":\"Short description\",\"command\":\"your shell command here\"}\n"
+        ."<<<END_FM_ACTION>>>\n"
+        ."FM_NEXT=WAIT\n"
+        ."- If no further command is needed and your answer is complete, end with:\n"
+        ."FM_NEXT=DONE";
+    return $out;
 }
 function fm_agent_runtime_context(){
     global $fm;
@@ -2136,6 +2499,13 @@ function fm_agent_call($prompt,&$chatUid,&$error=null,$includeSystemPrompt=false
     /* Include the full instruction on every request. The provider's chat
        memory is not a reliable place to keep the execution protocol. */
     $includeSystemPrompt=true;
+    $ps=fm_agent_provider_settings();
+    if($ps['provider']==='deepseek'||$ps['provider']==='openai'){
+        return fm_agent_call_openai_compat($prompt,$ps,$error,max(30,(int)$timeoutSeconds));
+    }
+    if($ps['provider']==='gemini'){
+        return fm_agent_call_gemini($prompt,$ps,$error,max(30,(int)$timeoutSeconds));
+    }
     $params=['prompt'=>fm_agent_system_prompt(fm_agent_runtime_context())."\n\n".$prompt];
     if(trim((string)$chatUid)!=='')$params['chat_uid']=trim((string)$chatUid);
     $payload=@json_encode($params,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
@@ -2458,6 +2828,8 @@ function fm_notify_pack_html(){
   box-shadow:var(--fmNt-shadow);-webkit-backdrop-filter:blur(30px) saturate(160%);backdrop-filter:blur(30px) saturate(160%);
   font:400 12.5px/1.5 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;
   animation:fmNtIn .26s cubic-bezier(.2,.9,.25,1) both;overflow:hidden}
+:root[data-theme="win11"] .shell.agent-open .guardian-update-card,
+:root[data-theme="win11d"] .shell.agent-open .guardian-update-card{right:calc(var(--agent-w,420px) + 16px)}
 :root[data-theme="win11"] .guardian-update-card .guardian-update-icon,
 :root[data-theme="win11d"] .guardian-update-card .guardian-update-icon{
   width:34px;height:34px;flex:0 0 34px;border-radius:8px;background:rgba(0,103,192,.12);
@@ -3480,9 +3852,8 @@ function fm_guardian_paused_seed(){
         $p=fm_guardian_paused_store_path();
         if(@is_file($p)){
             $raw=(string)@file_get_contents($p);
-            $nl=strpos($raw,"
-");
-            $d=@json_decode($nl===false?'':substr($raw,$nl+1),true);
+            $nl=strpos($raw,"\n");
+            $d=@json_decode($nl===false?'':trim(substr($raw,$nl+1)),true);
             if(is_array($d)&&isset($d['paused'])&&isset($d['build'])&&is_string($d['build'])&&$d['build']===$cur)
                 return true;   // this exact build already decided
         }
@@ -40905,6 +41276,8 @@ function fm_agent_parse_step($text){
        Normalize only separators before protocol tokens, never the newlines
        that belong inside a terminal command. */
     $text=(string)$text;
+    $text=preg_replace('/^\s*(?:```|~~~)[a-zA-Z0-9_-]*\s*\r?\n(\s*(?:<<<(?:FM_)?ACTION>>>|(?:FM_)?ACTION\s*[:=]).*?)\r?\n\s*(?:```|~~~)\s*$/ims',"$1",$text);
+    $text=preg_replace('/^\s*(?:```|~~~)(?:json)?\s*\r?\n(\s*\{\s*"(?:type|action)"\s*:\s*"(?:terminal|shell|command|exec|run|delete|rename|copy|move|create|mkdir|duplicate|extract)"[\s\S]*?\})\s*\r?\n\s*(?:```|~~~)\s*$/im',"<<<FM_ACTION>>>\n$1\n<<<END_FM_ACTION>>>",$text);
     $text=preg_replace('/(?<!^)(FM_ACTION\s*[:=])/i',"\n$1",$text);
     $text=preg_replace('/\\\\n(?=\s*(?:FM_ACTION|FM_NEXT|FM_PART_RECEIVED)\b)/i',"\n",$text);
     $segments=[];$buffer=[];$lines=preg_split('/\r\n|\n|\r/',(string)$text);$actions=[];$next=null;$title=null;$status='Thinking...';$inFence=false;$extraActions=0;$inActionEnvelope=false;$actionEnvelopeLines=[];
@@ -41034,7 +41407,7 @@ function fm_agent_repair_protocol_reply($reply,&$chatUid,&$error=null,$maxAttemp
        actionable response merely because that extra text is malformed. A
        second parsed action is never accepted here and still requires repair. */
     if(!empty($parsed['actions'])&&empty($parsed['extra_actions']))return[$reply,$parsed,true];
-    if(!fm_agent_reply_needs_protocol_repair($reply,$parsed))return[$reply,$parsed,true];
+    if($maxAttempts<=0||!fm_agent_reply_needs_protocol_repair($reply,$parsed))return[$reply,$parsed,true];
     fm_agent_debug_log('protocol_repair_start',[
         'reply_bytes'=>strlen((string)$reply),
         'parsed_actions'=>count($parsed['actions']??[]),
@@ -41282,6 +41655,7 @@ function fm_agent_request_step($prompt,&$chatUid,&$config,&$error=null,$includeS
         return['ok'=>false,'pending'=>!empty($config['pending_prompt'])||!empty($config['pending_result_parts'])||!empty($config['pending_actions'])||!empty($config['pending_action'])];
     }
     $config['chat_uid']=$chatUid;
+    $thinkingParts=fm_agent_extract_thinking($reply);
     $protocolError=null;
     [$reply,$parsed,$protocolValid]=fm_agent_repair_protocol_reply(fm_agent_strip_thinking_blocks($reply),$chatUid,$protocolError,$repairAttempts,$repairTimeout);
     if(!$protocolValid){
@@ -41328,7 +41702,7 @@ function fm_agent_request_step($prompt,&$chatUid,&$config,&$error=null,$includeS
         'pending'=>!empty($parsed['actions']),
         'elapsed_ms'=>round((microtime(true)-$stepStarted)*1000)
     ]);
-    return['ok'=>true,'reply'=>$reply,'segments'=>$segments,'status'=>$parsed['status']??'Thinking...','pending'=>!empty($parsed['actions']),'action_pending'=>!empty($parsed['actions']),'action_count'=>count($parsed['actions']??[])];
+    return['ok'=>true,'reply'=>$reply,'segments'=>$segments,'thinking'=>$thinkingParts,'status'=>$parsed['status']??'Thinking...','pending'=>!empty($parsed['actions']),'action_pending'=>!empty($parsed['actions']),'action_count'=>count($parsed['actions']??[])];
 }
 function fm_agent_multipart_step($message,$index,$total,$requestId,$reset,&$chatUid,&$config,$cwd,&$error=null){
     $error=null;
@@ -41453,7 +41827,8 @@ function fm_agent_run_pending_actions($fm,&$config,&$error=null){
      * the provider response cannot turn it into a write or another operation.
      * The original user request is sent again with the live result below.
      */
-    $preflightDone=!empty($config['environment_preflight_done']);
+    $ps=fm_agent_provider_settings();
+    $preflightDone=!empty($config['environment_preflight_done'])||($ps['provider']??'builtin')!=='builtin';
     if(!$preflightDone){
         $preflightAction=is_array($actions[0]??null)?$actions[0]:[];
         $preflightAction['type']='action';
@@ -42013,20 +42388,38 @@ if(isset($_GET['x'])){
             }
         }
         $pending=!empty($cfg['pending_prompt'])||!empty($cfg['pending_result_parts'])||!empty($cfg['pending_actions'])||!empty($cfg['pending_action']);
-        echo json_encode(['ok'=>true,'thread_id'=>$threadId,'messages'=>$messages,'threads'=>fm_agent_threads_list(),'title'=>fm_agent_normalize_title($cfg['title']??'')?:'New conversation','chat_uid'=>(string)($cfg['chat_uid']??''),'chunk_encoded_limit'=>fm_agent_user_chunk_limit($cfg,$fm->getCwd()),'next_chunk_encoded_limit'=>fm_agent_user_chunk_limit($cfg,$fm->getCwd(),false),'pending'=>$pending,'action_pending'=>!empty($cfg['pending_actions'])||!empty($cfg['pending_action']),'busy'=>fm_agent_thread_is_busy($threadId)],JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);exit;
+        $ps=fm_agent_provider_settings();
+        echo json_encode(['ok'=>true,'thread_id'=>$threadId,'messages'=>$messages,'threads'=>fm_agent_threads_list(),'title'=>fm_agent_normalize_title($cfg['title']??'')?:'New conversation','chat_uid'=>(string)($cfg['chat_uid']??''),'chunk_encoded_limit'=>fm_agent_user_chunk_limit($cfg,$fm->getCwd()),'next_chunk_encoded_limit'=>fm_agent_user_chunk_limit($cfg,$fm->getCwd(),false),'pending'=>$pending,'action_pending'=>!empty($cfg['pending_actions'])||!empty($cfg['pending_action']),'manual_awaiting_reply'=>!empty($cfg['manual_awaiting_reply']),'manual_prompt'=>(string)($cfg['manual_last_prompt']??''),'manual_step'=>(string)($cfg['manual_step']??'user_request'),'provider_settings'=>fm_agent_public_provider_settings($ps),'busy'=>fm_agent_thread_is_busy($threadId)],JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);exit;
     }
     if($xop==='agent_config'){
         $threadError='';$threadId=fm_agent_resolve_requested_thread($_GET['thread_id']??'',$threadError);
         if($threadId===''){http_response_code(409);echo json_encode(['error'=>$threadError],JSON_UNESCAPED_UNICODE);exit;}
         $cfg=fm_agent_config_load($threadId);
-        echo json_encode(['ok'=>true,'configured'=>true,'provider'=>'Assistant API','thread_id'=>$threadId,'threads'=>fm_agent_threads_list(),'title'=>fm_agent_normalize_title($cfg['title']??'')?:'New conversation','chat_uid'=>(string)($cfg['chat_uid']??''),'chunk_encoded_limit'=>fm_agent_user_chunk_limit($cfg,$fm->getCwd()),'next_chunk_encoded_limit'=>fm_agent_user_chunk_limit($cfg,$fm->getCwd(),false),'pending'=>!empty($cfg['pending_prompt'])||!empty($cfg['pending_result_parts'])||!empty($cfg['pending_actions'])||!empty($cfg['pending_action']),'busy'=>fm_agent_thread_is_busy($threadId)],JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);exit;
+        $ps=fm_agent_provider_settings();
+        $pubPs=fm_agent_public_provider_settings($ps);
+        echo json_encode(['ok'=>true,'configured'=>true,'provider'=>$pubPs['provider_label'],'provider_settings'=>$pubPs,'thread_id'=>$threadId,'threads'=>fm_agent_threads_list(),'title'=>fm_agent_normalize_title($cfg['title']??'')?:'New conversation','chat_uid'=>(string)($cfg['chat_uid']??''),'chunk_encoded_limit'=>fm_agent_user_chunk_limit($cfg,$fm->getCwd()),'next_chunk_encoded_limit'=>fm_agent_user_chunk_limit($cfg,$fm->getCwd(),false),'pending'=>!empty($cfg['pending_prompt'])||!empty($cfg['pending_result_parts'])||!empty($cfg['pending_actions'])||!empty($cfg['pending_action']),'busy'=>fm_agent_thread_is_busy($threadId)],JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);exit;
     }
     if($xop==='agent_config_save'){
         if($_SERVER['REQUEST_METHOD']!=='POST'||!hash_equals((string)($_SESSION['csrf_token']??''),(string)($_POST['csrf_token']??''))){echo json_encode(['error'=>'Security error.']);exit;}
-        $threadError='';$threadId=fm_agent_resolve_requested_thread($_POST['thread_id']??'',$threadError);
-        if($threadId===''){http_response_code(409);echo json_encode(['error'=>$threadError],JSON_UNESCAPED_UNICODE);exit;}
-        $cfg=fm_agent_config_load($threadId);
-        echo json_encode(['ok'=>fm_agent_config_save($cfg),'configured'=>true,'provider'=>'Assistant API']);exit;
+        $savedOk=fm_agent_save_provider_settings($_POST);
+        $ps=fm_agent_provider_settings();
+        $pubPs=fm_agent_public_provider_settings($ps);
+        echo json_encode(['ok'=>$savedOk,'configured'=>true,'provider'=>$pubPs['provider_label'],'provider_settings'=>$pubPs],JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);exit;
+    }
+    if($xop==='agent_models'){
+        if($_SERVER['REQUEST_METHOD']!=='POST'||!hash_equals((string)($_SESSION['csrf_token']??''),(string)($_POST['csrf_token']??''))){echo json_encode(['error'=>'Security error.']);exit;}
+        $ps=fm_agent_provider_settings();
+        $reqProv=strtolower(trim((string)($_POST['provider']??$ps['provider'])));
+        $cat=fm_agent_provider_catalog();
+        if(isset($cat[$reqProv]))$ps['provider']=$reqProv;
+        $reqUrl=trim((string)($_POST['base_url']??''));
+        if($reqUrl!=='')$ps['base_url']=$reqUrl;
+        $reqKey=trim((string)($_POST['api_key']??''));
+        if($reqKey!==''&&strpos($reqKey,'••••')===false)$ps['api_key']=$reqKey;
+        elseif(isset($ps['keys'][$ps['provider']]))$ps['api_key']=(string)$ps['keys'][$ps['provider']];
+        $fetchErr=null;
+        $models=fm_agent_fetch_provider_models($ps,$fetchErr);
+        echo json_encode(['ok'=>$fetchErr===null,'models'=>$models,'error'=>$fetchErr],JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);exit;
     }
     if($xop==='agent_clear'){
         if($_SERVER['REQUEST_METHOD']!=='POST'||!hash_equals((string)($_SESSION['csrf_token']??''),(string)($_POST['csrf_token']??''))){echo json_encode(['error'=>'Security error.']);exit;}
@@ -42141,6 +42534,20 @@ if(isset($_GET['x'])){
         $history=fm_agent_load($threadId);
         $history[]=['role'=>'user','content'=>$message,'time'=>time()];
         fm_agent_save($history,$threadId);
+        $ps=fm_agent_provider_settings();
+        if($ps['provider']==='manual'){
+            $manualPrompt=fm_agent_build_manual_prompt(fm_agent_prompt([],$fm->getCwd(),$message),$fm->getCwd(),$threadId,false);
+            $agentConfig['environment_preflight_done']=true;
+            $agentConfig['manual_awaiting_reply']=true;
+            $agentConfig['manual_last_prompt']=$manualPrompt;
+            $agentConfig['manual_step']='user_request';
+            if(($agentConfig['title']??'')===''||($agentConfig['title']??'')==='New conversation'){
+                $agentConfig['title']=fm_agent_normalize_title($message)?:'New conversation';
+            }
+            fm_agent_config_save($agentConfig);
+            echo json_encode(['ok'=>true,'manual_mode'=>true,'manual_prompt'=>$manualPrompt,'manual_step'=>'user_request','thread_id'=>$threadId,'title'=>fm_agent_normalize_title($agentConfig['title']??'')?:'New conversation','threads'=>fm_agent_threads_list(),'chunk_encoded_limit'=>fm_agent_user_chunk_limit($agentConfig,$fm->getCwd()),'next_chunk_encoded_limit'=>fm_agent_user_chunk_limit($agentConfig,$fm->getCwd(),false),'pending'=>false,'action_pending'=>false,'cwd'=>$fm->getCwd()],JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);exit;
+        }
+        unset($agentConfig['manual_awaiting_reply'],$agentConfig['manual_last_prompt'],$agentConfig['manual_step']);
         $agentError='';
          $systemPromptIncluded=fm_agent_should_send_system_prompt($agentConfig,true);
          $step=fm_agent_request_step(fm_agent_prompt([],$fm->getCwd(),$message),$chatUid,$agentConfig,$agentError,$systemPromptIncluded);
@@ -42150,7 +42557,7 @@ if(isset($_GET['x'])){
          }
         if(empty($step['ok'])){
             $detail=trim(preg_replace('/\s+/',' ',(string)$agentError));
-            if($detail!=='')$detail=' Assistant API: '.mb_substr($detail,0,260);
+            if($detail!=='')$detail=' '.$ps['provider_label'].': '.mb_substr($detail,0,260);
             $cacheHint=(stripos((string)$agentError,'context')!==false||stripos((string)$agentError,'token')!==false||stripos((string)$agentError,'too large')!==false)
                 ?' Clear the conversation and try again if the request context is too large.'
                 :'';
@@ -42161,9 +42568,9 @@ if(isset($_GET['x'])){
             }
             http_response_code(502);echo json_encode(['error'=>$errorText,'retryable'=>true,'pending'=>!empty($step['pending'])],JSON_UNESCAPED_UNICODE);exit;
         }
-        $history[]=['role'=>'assistant','content'=>(string)($step['reply']??''),'segments'=>$step['segments'],'pending'=>!empty($step['pending']),'time'=>time()];
+        $history[]=['role'=>'assistant','content'=>(string)($step['reply']??''),'segments'=>$step['segments'],'thinking_parts'=>$step['thinking']??[],'pending'=>!empty($step['pending']),'time'=>time()];
         fm_agent_save($history,$threadId);
-        echo json_encode(['ok'=>true,'thread_id'=>$threadId,'reply'=>$step['reply'],'segments'=>$step['segments'],'status'=>$step['status']??'Thinking...','title'=>fm_agent_normalize_title($agentConfig['title']??'')?:'New conversation','threads'=>fm_agent_threads_list(),'chunk_encoded_limit'=>fm_agent_user_chunk_limit($agentConfig,$fm->getCwd()),'next_chunk_encoded_limit'=>fm_agent_user_chunk_limit($agentConfig,$fm->getCwd(),false),'pending'=>!empty($step['pending']),'action_pending'=>!empty($step['action_pending']),'cwd'=>$fm->getCwd()],JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);exit;
+        echo json_encode(['ok'=>true,'thread_id'=>$threadId,'reply'=>$step['reply'],'segments'=>$step['segments'],'thinking'=>$step['thinking']??[],'status'=>$step['status']??'Thinking...','title'=>fm_agent_normalize_title($agentConfig['title']??'')?:'New conversation','threads'=>fm_agent_threads_list(),'chunk_encoded_limit'=>fm_agent_user_chunk_limit($agentConfig,$fm->getCwd()),'next_chunk_encoded_limit'=>fm_agent_user_chunk_limit($agentConfig,$fm->getCwd(),false),'pending'=>!empty($step['pending']),'action_pending'=>!empty($step['action_pending']),'cwd'=>$fm->getCwd()],JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);exit;
     }
     if($xop==='agent_action'){
         if($_SERVER['REQUEST_METHOD']!=='POST'||!hash_equals((string)($_SESSION['csrf_token']??''),(string)($_POST['csrf_token']??''))){echo json_encode(['error'=>'Security error.']);exit;}
@@ -42251,6 +42658,17 @@ if(isset($_GET['x'])){
         $chatUid=trim((string)($agentConfig['chat_uid']??''));$agentError='';
         $remainingParts=is_array($agentConfig['pending_result_parts']??null)
             ?array_values($agentConfig['pending_result_parts']):[];
+        $ps=fm_agent_provider_settings();
+        if($ps['provider']==='manual'){
+            $combinedResult=$nextPrompt.($remainingParts?("\n\n".implode("\n\n",$remainingParts)):'');
+            $manualPrompt=fm_agent_build_manual_prompt($combinedResult,$fm->getCwd(),$threadId,true);
+            unset($agentConfig['pending_prompt'],$agentConfig['pending_result_parts'],$agentConfig['pending_fallback'],$agentConfig['pending_thinking_parts']);
+            $agentConfig['manual_awaiting_reply']=true;
+            $agentConfig['manual_last_prompt']=$manualPrompt;
+            $agentConfig['manual_step']='action_result';
+            fm_agent_config_save($agentConfig);
+            echo json_encode(['ok'=>true,'manual_mode'=>true,'manual_prompt'=>$manualPrompt,'manual_step'=>'action_result','thread_id'=>$threadId,'title'=>fm_agent_normalize_title($agentConfig['title']??'')?:'New conversation','threads'=>fm_agent_threads_list(),'pending'=>false,'action_pending'=>false,'cwd'=>$fm->getCwd()],JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);exit;
+        }
         if($remainingParts){
             /* Intermediate result parts are deliberately not parsed or
                written to the visible transcript. The provider must only
@@ -42362,10 +42780,39 @@ if(isset($_GET['x'])){
             ]);
             echo json_encode(['ok'=>true,'thread_id'=>$threadId,'reply'=>$fallback,'segments'=>[['type'=>'message','text'=>$fallback]],'title'=>fm_agent_normalize_title($agentConfig['title']??'')?:'New conversation','threads'=>fm_agent_threads_list(),'pending'=>false,'action_pending'=>false,'recovered'=>true,'cwd'=>$fm->getCwd()],JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);exit;
         }
+        $allThinking=array_values(array_merge(is_array($step['thinking_parts']??null)?$step['thinking_parts']:[],is_array($step['thinking']??null)?$step['thinking']:[]));
         $history=fm_agent_load($threadId);
-        $history[]=['role'=>'assistant','content'=>(string)($step['reply']??''),'segments'=>$step['segments'],'thinking_parts'=>$step['thinking_parts']??[],'pending'=>!empty($step['pending']),'time'=>time()];
+        $history[]=['role'=>'assistant','content'=>(string)($step['reply']??''),'segments'=>$step['segments'],'thinking_parts'=>$allThinking,'pending'=>!empty($step['pending']),'time'=>time()];
         fm_agent_save($history,$threadId);
-        echo json_encode(['ok'=>true,'thread_id'=>$threadId,'reply'=>$step['reply'],'segments'=>$step['segments'],'status'=>$step['status']??'Thinking...','title'=>fm_agent_normalize_title($agentConfig['title']??'')?:'New conversation','threads'=>fm_agent_threads_list(),'pending'=>!empty($step['pending']),'action_pending'=>!empty($step['action_pending']),'cwd'=>$fm->getCwd()],JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);exit;
+        echo json_encode(['ok'=>true,'thread_id'=>$threadId,'reply'=>$step['reply'],'segments'=>$step['segments'],'thinking'=>$allThinking,'status'=>$step['status']??'Thinking...','title'=>fm_agent_normalize_title($agentConfig['title']??'')?:'New conversation','threads'=>fm_agent_threads_list(),'pending'=>!empty($step['pending']),'action_pending'=>!empty($step['action_pending']),'cwd'=>$fm->getCwd()],JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);exit;
+    }
+    if($xop==='agent_manual_reply'){
+        if($_SERVER['REQUEST_METHOD']!=='POST'||!hash_equals((string)($_SESSION['csrf_token']??''),(string)($_POST['csrf_token']??''))){echo json_encode(['error'=>'Security error.']);exit;}
+        @ignore_user_abort(true);
+        $replyText=trim((string)($_POST['reply']??''));
+        if($replyText===''){echo json_encode(['error'=>'Paste the AI response first.']);exit;}
+        $threadError='';$threadId=fm_agent_resolve_requested_thread($_POST['thread_id']??'',$threadError);
+        if($threadId===''){http_response_code(409);echo json_encode(['error'=>$threadError,'retryable'=>false],JSON_UNESCAPED_UNICODE);exit;}
+        $agentThreadLock=null;
+        if(!fm_agent_acquire_thread_lock($threadId,$agentThreadLock)){
+            http_response_code(409);
+            echo json_encode(['error'=>'This conversation is active in another session.','busy'=>true,'retryable'=>true,'retry_after_ms'=>1200],JSON_UNESCAPED_UNICODE);exit;
+        }
+        $agentConfig=fm_agent_config_load($threadId);
+        $agentConfig['environment_preflight_done']=true;
+        unset($agentConfig['manual_awaiting_reply'],$agentConfig['manual_last_prompt'],$agentConfig['manual_step']);
+        $chatUid=trim((string)($agentConfig['chat_uid']??''));
+        $thinkingParts=fm_agent_extract_thinking($replyText);
+        $agentError='';
+        $step=fm_agent_request_step_from_reply(fm_agent_strip_thinking_blocks($replyText),$chatUid,$agentConfig,$agentError,0,10);
+        if(empty($step['ok'])){
+            http_response_code(400);
+            echo json_encode(['error'=>$agentError?:'Could not parse the pasted response.','retryable'=>false],JSON_UNESCAPED_UNICODE);exit;
+        }
+        $history=fm_agent_load($threadId);
+        $history[]=['role'=>'assistant','content'=>(string)($step['reply']??''),'segments'=>$step['segments'],'thinking_parts'=>$thinkingParts,'pending'=>!empty($step['pending']),'time'=>time()];
+        fm_agent_save($history,$threadId);
+        echo json_encode(['ok'=>true,'thread_id'=>$threadId,'reply'=>$step['reply'],'segments'=>$step['segments'],'thinking'=>$thinkingParts,'status'=>$step['status']??'Thinking...','title'=>fm_agent_normalize_title($agentConfig['title']??'')?:'New conversation','threads'=>fm_agent_threads_list(),'pending'=>!empty($step['pending']),'action_pending'=>!empty($step['action_pending']),'cwd'=>$fm->getCwd()],JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);exit;
     }
     /* R79 · the icon packs. The page asks for the table of what is installed and
        for single files; if a file is missing it asks for a restore, which is
@@ -46750,7 +47197,7 @@ body.term-standalone .term-win{position:fixed;inset:0}
 /* ══ ASSISTANT AGENT ══ */
  .shell{--agent-w:420px;--fm-music-pane-w:min(560px,max(360px,calc(100vw - 520px)))}
 .shell.agent-open .main{margin-right:var(--agent-w);transition:margin-right .2s var(--out)}
- .agent-panel{position:fixed;z-index:170;top:var(--th);right:0;bottom:var(--bh);width:var(--agent-w);min-width:320px;min-height:0;background:var(--panel);border-left:1px solid var(--border2);box-shadow:-18px 0 48px rgba(0,0,0,.26);display:flex;flex-direction:column;transform:translateX(105%);visibility:hidden;transition:transform .28s var(--spring),visibility 0s linear .28s}
+ .agent-panel{position:fixed;z-index:210;top:var(--th);right:0;bottom:var(--bh);width:var(--agent-w);min-width:320px;min-height:0;background:var(--panel);border-left:1px solid var(--border2);box-shadow:-18px 0 48px rgba(0,0,0,.26);display:flex;flex-direction:column;transform:translateX(105%);visibility:hidden;transition:transform .28s var(--spring),visibility 0s linear .28s}
 .agent-panel.open{transform:translateX(0);visibility:visible;transition:transform .28s var(--spring),visibility 0s}
 .agent-resize{position:absolute;left:-5px;top:0;bottom:0;width:10px;cursor:col-resize;z-index:4}
 .agent-resize::after{content:'';position:absolute;left:4px;top:50%;width:2px;height:48px;border-radius:2px;background:var(--border2);transform:translateY(-50%);transition:height .15s,background .15s}
@@ -46792,8 +47239,45 @@ body.term-standalone .term-win{position:fixed;inset:0}
  .agent-head-actions .btn:focus-visible{outline:2px solid var(--t2);outline-offset:2px}
  .agent-head-actions .btn svg{width:17px;height:17px;stroke-width:1.8}
 @keyframes agentPulse{50%{opacity:.35;transform:scale(.75)}}
-.agent-settings{padding:12px 14px;border-bottom:1px solid var(--border);background:rgba(139,92,246,.045);flex-shrink:0}
+.agent-settings{padding:12px 14px;border-bottom:1px solid var(--border);background:rgba(139,92,246,.045);flex-shrink:0;max-height:66vh;overflow-y:auto}
 .agent-settings[hidden]{display:none}.agent-settings-title{font-size:11.5px;font-weight:700;color:var(--t1);margin-bottom:4px}
+.agent-settings-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;direction:rtl}
+.agent-settings-close{width:24px;height:24px;border:0;border-radius:6px;background:transparent;color:var(--t3);cursor:pointer;font-size:12px;line-height:1}
+.agent-settings-close:hover{background:var(--hov);color:var(--t1)}
+.agent-mode-badge{order:1;display:inline-flex;align-items:center;gap:5px;max-width:170px;height:24px;padding:0 8px;border:1px solid var(--border2);border-radius:999px;background:var(--surf);color:var(--t2);font-size:10.5px;font-weight:600;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex-shrink:0;direction:ltr}
+.agent-mode-badge:hover{background:var(--hov);color:var(--t1);border-color:rgba(139,92,246,.5)}
+.agent-mode-badge.is-manual{border-color:rgba(16,185,129,.45);color:#6ee7b7;background:rgba(16,185,129,.09)}
+.agent-mode-badge.is-deepseek{border-color:rgba(59,130,246,.45);color:#93c5fd;background:rgba(59,130,246,.09)}
+.agent-cfg-grid{display:flex;flex-direction:column;gap:8px;direction:rtl;text-align:right}
+.agent-cfg-api-fields{display:flex;flex-direction:column;gap:8px}
+.agent-cfg-api-fields[hidden]{display:none!important}
+.agent-cfg-field{display:flex;flex-direction:column;gap:4px;font-size:10.5px;color:var(--t2);font-weight:600}
+.agent-cfg-lbl-row{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.agent-cfg-mini-btn{border:1px solid var(--border2);border-radius:5px;background:var(--surf);color:var(--t2);padding:2px 7px;font-size:9.5px;font-weight:600;cursor:pointer}
+.agent-cfg-mini-btn:hover{background:var(--hov);color:var(--t1)}
+.agent-cfg-field select,.agent-cfg-field input{width:100%;height:31px;padding:4px 9px;background:var(--field,var(--surf));border:1px solid var(--border2);border-radius:7px;color:var(--t1);font-size:11px;outline:0;direction:ltr;text-align:left}
+.agent-cfg-field select:focus,.agent-cfg-field input:focus{border-color:rgba(139,92,246,.6)}
+.agent-cfg-manual-note{padding:9px 10px;border:1px solid rgba(16,185,129,.32);border-radius:8px;background:rgba(16,185,129,.07);color:var(--t1);font-size:10.5px;line-height:1.55;direction:rtl;text-align:right}
+.agent-cfg-manual-note[hidden]{display:none!important}
+.agent-cfg-manual-note strong{display:block;color:#6ee7b7;margin-bottom:3px;font-size:11px}
+.agent-cfg-manual-note p{margin:0;color:var(--t2);font-size:10.5px}
+.agent-cfg-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:2px;flex-wrap:wrap}
+.agent-cfg-save-btn{height:30px;padding:0 12px;border:1px solid rgba(139,92,246,.5);border-radius:7px;background:rgba(139,92,246,.18);color:var(--t1);font-size:11px;font-weight:650;cursor:pointer}
+.agent-cfg-save-btn:hover{background:rgba(139,92,246,.28)}
+.agent-manual-card{display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid rgba(16,185,129,.38);border-radius:12px;background:linear-gradient(145deg,rgba(16,185,129,.08),rgba(15,23,42,.35));color:var(--t1);direction:rtl;text-align:right;animation:agentIn .22s var(--spring) both}
+.agent-manual-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.agent-manual-badge{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;background:rgba(16,185,129,.16);color:#6ee7b7;font-size:10.5px;font-weight:700}
+.agent-manual-tools{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.agent-manual-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:28px;padding:0 10px;border:1px solid var(--border2);border-radius:7px;background:var(--surf);color:var(--t1);font-size:10.5px;font-weight:600;cursor:pointer}
+.agent-manual-btn:hover{background:var(--hov);border-color:var(--t2)}
+.agent-manual-btn.primary{border-color:rgba(16,185,129,.55);background:rgba(16,185,129,.2);color:#d1fae5;font-weight:700}
+.agent-manual-btn.primary:hover{background:rgba(16,185,129,.32)}
+.agent-manual-hint{font-size:11px;line-height:1.55;color:var(--t2);margin:0}
+.agent-manual-prompt-preview{max-height:150px;overflow:auto;padding:8px 9px;border:1px solid var(--border);border-radius:7px;background:rgba(0,0,0,.28);color:var(--t2);font:10px/1.45 'JetBrains Mono',monospace;white-space:pre-wrap;word-break:break-word;direction:ltr;text-align:left;margin:0}
+.agent-manual-prompt-preview[hidden]{display:none!important}
+.agent-manual-reply-input{width:100%;min-height:105px;max-height:260px;resize:vertical;padding:9px 10px;border:1px solid var(--border2);border-radius:9px;background:var(--surf);color:var(--t1);font-size:11.5px;line-height:1.55;outline:0;direction:auto}
+.agent-manual-reply-input:focus{border-color:rgba(16,185,129,.65);box-shadow:0 0 0 2px rgba(16,185,129,.14)}
+.agent-manual-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .agent-settings p{font-size:10.5px;line-height:1.45;color:var(--t3);margin:0 0 9px}.agent-key-row{display:flex;gap:6px}
  .agent-new-chat-row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;padding-top:9px;border-top:1px solid var(--border)}
  .agent-new-chat-row span{font-size:10.5px;color:var(--t3);line-height:1.35}
@@ -50760,6 +51244,7 @@ input.inp,select.inp{height:32px}
   <div class="agent-resize" id="agentResize" role="separator" aria-orientation="vertical" aria-label="Resize Assistant Agent"></div>
   <div class="agent-head">
     <button type="button" class="agent-history-toggle" id="agentHistoryToggle" title="Conversation history" aria-label="Conversation history" aria-expanded="false"><i></i><i></i><i></i></button>
+    <button type="button" class="agent-mode-badge" id="agentModeBadge" title="تغيير API أو تفعيل الوضع اليدوي · Provider & Mode Settings">Assistant API</button>
     <div class="agent-conversation-title" id="agentConversationTitle">New conversation</div>
   </div>
   <div class="agent-history-drawer" id="agentHistoryDrawer" aria-hidden="true">
@@ -50774,10 +51259,52 @@ input.inp,select.inp{height:32px}
     <button type="button" class="agent-history-new" id="agentThreadNew"><svg aria-hidden="true" viewBox="0 0 24 24" style="width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;margin-right:5px;vertical-align:-2px"><path d="M12 5v14M5 12h14"/></svg>New conversation</button>
   </div>
    <div class="agent-settings" id="agentSettings" hidden>
-     <div class="agent-settings-title">Assistant API connection</div>
-      <p>This agent uses the configured Assistant API. Each conversation keeps its own chat ID and pending action state.</p>
-     <div class="agent-key-state" id="agentKeyState">Connected</div>
-      <div class="agent-clear-state" id="agentClearState" aria-live="polite"></div>
+     <div class="agent-settings-top">
+       <div class="agent-settings-title">إعدادات الذكاء الاصطناعي والوضع اليدوي · AI & Mode Settings</div>
+       <button type="button" class="agent-settings-close" id="agentSettingsClose" aria-label="Close settings">✕</button>
+     </div>
+     <div class="agent-cfg-grid">
+       <label class="agent-cfg-field">
+         <span>مزود الذكاء الاصطناعي / Mode & Provider</span>
+         <select id="agentProviderSelect">
+           <option value="deepseek">DeepSeek API (All Models: V3 / R1 / Coder)</option>
+           <option value="manual">الوضع اليدوي بدون API (نسخ تلقائي ولصق يدوي)</option>
+           <option value="builtin">Built-in Assistant API (Default)</option>
+           <option value="openai">OpenAI / OpenRouter / Custom API</option>
+           <option value="gemini">Google Gemini API</option>
+         </select>
+       </label>
+       <div class="agent-cfg-api-fields" id="agentCfgApiFields">
+         <label class="agent-cfg-field">
+           <div class="agent-cfg-lbl-row">
+             <span>النموذج / Model</span>
+             <button type="button" class="agent-cfg-mini-btn" id="agentFetchModelsBtn" title="جلب النماذج المتاحة من API">↻ جلب النماذج (Fetch Models)</button>
+           </div>
+           <select id="agentModelSelect"></select>
+           <input type="text" id="agentCustomModelInput" placeholder="أو اكتب معرف النموذج يدوياً (مثال: deepseek-chat أو deepseek-reasoner)" hidden>
+         </label>
+         <label class="agent-cfg-field" id="agentApiKeyFieldWrap">
+           <div class="agent-cfg-lbl-row">
+             <span>مفتاح API / API Key</span>
+             <button type="button" class="agent-cfg-mini-btn" id="agentClearKeyBtn" title="مسح المفتاح المحفوظ">مسح المفتاح</button>
+           </div>
+           <input type="password" id="agentApiKeyInput" placeholder="sk-..." autocomplete="off" spellcheck="false">
+         </label>
+         <label class="agent-cfg-field" id="agentBaseUrlFieldWrap">
+           <span>رابط API / Base URL</span>
+           <input type="text" id="agentBaseUrlInput" placeholder="https://api.deepseek.com" spellcheck="false">
+         </label>
+       </div>
+       <div class="agent-cfg-manual-note" id="agentCfgManualNote" hidden>
+         <strong>⚡ الوضع اليدوي بدون API (Manual Copy & Paste Bridge):</strong>
+         <p>أرسل رسالتك كالمعتاد، وسيقوم الـ Agent بتجهيز البرومبت الكامل (مع System Prompt وسياق المجلد والملفات) و<b>نسخه تلقائياً إلى حافظة جهازك</b>، ثم تظهر لك خانة داخل المحادثة لتلصق فيها رد أي ذكاء اصطناعي (DeepSeek، ChatGPT، Claude، Gemini...) ليتم تنفيذه تلقائياً خطوة بخطوة.</p>
+       </div>
+       <div class="agent-cfg-actions">
+         <button type="button" class="agent-cfg-save-btn" id="agentSaveConfigBtn">حفظ وتفعيل الإعدادات · Save Settings</button>
+         <div class="agent-key-state" id="agentKeyState">Connected</div>
+       </div>
+     </div>
+     <div class="agent-clear-state" id="agentClearState" aria-live="polite"></div>
    </div>
   <div class="agent-messages" id="agentMessages">
     <div class="agent-welcome" id="agentWelcome">
@@ -54963,10 +55490,15 @@ async function agentRenderHistoryItems(items){
   }
 }
 function agentHistorySnapshotKey(data){
-  try{return JSON.stringify([data?.thread_id||'',data?.messages||[],!!data?.pending,!!data?.action_pending,!!data?.busy,data?.title||'']);}
+  try{return JSON.stringify([data?.thread_id||'',data?.messages||[],!!data?.pending,!!data?.action_pending,!!data?.manual_awaiting_reply,!!data?.busy,data?.title||'']);}
   catch(e){return String(Date.now());}
 }
 function agentShowHistoryState(data){
+  if(data?.provider_settings)agentApplyProviderSettings(data.provider_settings,false);
+  if(data?.manual_awaiting_reply&&data?.manual_prompt){
+    void agentRenderManualBridge({manual_prompt:data.manual_prompt,manual_step:data.manual_step||'user_request'},false);
+    return;
+  }
   if(data?.busy){
     agentAddNotice('This conversation is active in another session. Live updates are enabled and will appear automatically.');
   }else if(data?.action_pending||data?.pending){
@@ -55004,9 +55536,8 @@ async function agentSyncLive(force=false){
     agentSetTitle(d.title||'New conversation');
     const signature=agentHistorySnapshotKey(d);
     if(!force&&signature===agentHistorySignature)return;
-    /* Never redraw over a locally active request. Its server request keeps
-       running after a tab switch and the normal response will reconcile it. */
-    if(agentBusy||agentAbortController)return;
+    /* Never redraw over a locally active request or an open Manual Bridge box. */
+    if(agentBusy||agentAbortController||agentMessages?.querySelector('.agent-manual-card'))return;
     await agentRenderHistoryItems(d.messages);
     if(generation!==agentLiveSyncGeneration||threadId!==agentThreadId)return;
     agentHistoryLoaded=true;agentHistorySignature=signature;agentShowHistoryState(d);agentScroll();
@@ -55070,18 +55601,274 @@ agentHistoryList?.addEventListener('click',e=>{
   const row=e.target.closest('[data-thread-id]');
   if(row)void agentSelectThread(row.dataset.threadId);
 });
-document.getElementById('agentSettingsBtn')?.addEventListener('click',()=>{
+const agentModeBadge=document.getElementById('agentModeBadge');
+const agentProviderSelect=document.getElementById('agentProviderSelect');
+const agentCfgApiFields=document.getElementById('agentCfgApiFields');
+const agentCfgManualNote=document.getElementById('agentCfgManualNote');
+const agentModelSelect=document.getElementById('agentModelSelect');
+const agentCustomModelInput=document.getElementById('agentCustomModelInput');
+const agentApiKeyFieldWrap=document.getElementById('agentApiKeyFieldWrap');
+const agentBaseUrlFieldWrap=document.getElementById('agentBaseUrlFieldWrap');
+const agentApiKeyInput=document.getElementById('agentApiKeyInput');
+const agentBaseUrlInput=document.getElementById('agentBaseUrlInput');
+const agentFetchModelsBtn=document.getElementById('agentFetchModelsBtn');
+const agentClearKeyBtn=document.getElementById('agentClearKeyBtn');
+const agentSaveConfigBtn=document.getElementById('agentSaveConfigBtn');
+let agentProviderCatalog=null,agentProviderStates={},agentCurrentProvider='builtin',agentCurrentModel='default';
+function agentToggleSettings(force){
   if(!agentSettings)return;
-  agentSettings.hidden=!agentSettings.hidden;
-  if(!agentSettings.hidden)agentLoadConfig();
-});
+  agentSettings.hidden=typeof force==='boolean'?!force:!agentSettings.hidden;
+  if(!agentSettings.hidden){
+    if(agentProviderCatalog)agentSyncProviderUI(agentCurrentProvider,agentCurrentModel);
+    else void agentLoadConfig(true);
+  }
+}
+document.getElementById('agentSettingsBtn')?.addEventListener('click',()=>agentToggleSettings());
+agentModeBadge?.addEventListener('click',()=>agentToggleSettings());
+document.getElementById('agentSettingsClose')?.addEventListener('click',()=>agentToggleSettings(false));
 agentThreadNew?.addEventListener('click',agentCreateThread);
-async function agentLoadConfig(){
+function agentUpdateModeBadge(prov,model){
+  if(!agentModeBadge)return;
+  agentModeBadge.classList.remove('is-manual','is-deepseek');
+  if(prov==='manual'){
+    agentModeBadge.textContent='⚡ Manual · بدون API';
+    agentModeBadge.classList.add('is-manual');
+  }else if(prov==='deepseek'){
+    agentModeBadge.textContent='DeepSeek · '+(model||'deepseek-chat');
+    agentModeBadge.classList.add('is-deepseek');
+  }else if(prov==='openai'){
+    agentModeBadge.textContent='OpenAI · '+(model||'gpt-4o');
+  }else if(prov==='gemini'){
+    agentModeBadge.textContent='Gemini · '+(model||'gemini-2.5-flash');
+  }else{
+    agentModeBadge.textContent='Assistant API';
+  }
+}
+function agentPopulateModelSelect(prov,selectedModel,customModels=null){
+  if(!agentModelSelect)return;
+  const def=(agentProviderCatalog&&agentProviderCatalog[prov])?agentProviderCatalog[prov]:null;
+  const models=Array.isArray(customModels)?customModels:(def&&Array.isArray(def.models)?def.models:[]);
+  agentModelSelect.innerHTML='';
+  let matched=false;
+  models.forEach(m=>{
+    const opt=document.createElement('option');
+    opt.value=m.id;opt.textContent=m.label||m.id;
+    if(m.id===selectedModel)matched=true;
+    agentModelSelect.appendChild(opt);
+  });
+  const customOpt=document.createElement('option');
+  customOpt.value='__custom__';customOpt.textContent='نموذج مخصص (Custom Model ID)...';
+  agentModelSelect.appendChild(customOpt);
+  if(selectedModel&&!matched&&prov!=='builtin'&&prov!=='manual'){
+    agentModelSelect.value='__custom__';
+    if(agentCustomModelInput){agentCustomModelInput.hidden=false;agentCustomModelInput.value=selectedModel;}
+  }else{
+    if(matched)agentModelSelect.value=selectedModel;
+    if(agentCustomModelInput){agentCustomModelInput.hidden=true;agentCustomModelInput.value='';}
+  }
+}
+function agentSyncProviderUI(prov,selectedModel=''){
+  if(!agentProviderSelect)return;
+  agentProviderSelect.value=prov;
+  const isManual=prov==='manual',isBuiltin=prov==='builtin';
+  if(agentCfgManualNote)agentCfgManualNote.hidden=!isManual;
+  if(agentCfgApiFields)agentCfgApiFields.hidden=isManual||isBuiltin;
+  if(agentFetchModelsBtn)agentFetchModelsBtn.hidden=(prov!=='deepseek'&&prov!=='openai');
+  const st=agentProviderStates[prov]||{};
+  const def=(agentProviderCatalog&&agentProviderCatalog[prov])?agentProviderCatalog[prov]:{};
+  const modelToUse=selectedModel||def.default_model||'';
+  agentPopulateModelSelect(prov,modelToUse);
+  if(agentBaseUrlInput)agentBaseUrlInput.value=st.base_url||def.base_url||'';
+  if(agentApiKeyInput){
+    agentApiKeyInput.value='';
+    agentApiKeyInput.placeholder=st.has_key?('Saved key: '+st.masked_key+' (leave blank to keep)'):'sk-...';
+  }
+}
+agentProviderSelect?.addEventListener('change',()=>{
+  agentSyncProviderUI(agentProviderSelect.value,'');
+});
+agentModelSelect?.addEventListener('change',()=>{
+  if(!agentCustomModelInput)return;
+  const isCustom=agentModelSelect.value==='__custom__';
+  agentCustomModelInput.hidden=!isCustom;
+  if(isCustom)agentCustomModelInput.focus();
+});
+function agentApplyProviderSettings(ps,syncInputs=true){
+  if(!ps||typeof ps!=='object')return;
+  if(ps.catalog)agentProviderCatalog=ps.catalog;
+  if(ps.provider_states)agentProviderStates=ps.provider_states;
+  agentCurrentProvider=ps.provider||'builtin';
+  agentCurrentModel=ps.model||'default';
+  agentUpdateModeBadge(agentCurrentProvider,agentCurrentModel);
+  if(syncInputs)agentSyncProviderUI(agentCurrentProvider,agentCurrentModel);
+  if(agentKeyState){
+    if(agentCurrentProvider==='manual'){
+      agentKeyState.textContent='Active · الوضع اليدوي بدون API (نسخ ولصق)';
+      agentKeyState.classList.remove('empty');
+    }else if(agentCurrentProvider==='builtin'){
+      agentKeyState.textContent='Connected · Built-in Assistant API';
+      agentKeyState.classList.remove('empty');
+    }else if(ps.has_key){
+      agentKeyState.textContent='Connected · '+ps.provider_label+' ('+agentCurrentModel+')';
+      agentKeyState.classList.remove('empty');
+    }else{
+      agentKeyState.textContent='API Key required for '+ps.provider_label;
+      agentKeyState.classList.add('empty');
+    }
+  }
+}
+async function agentSaveProviderConfig(clearKey=false){
+  if(!agentProviderSelect)return;
+  const prov=agentProviderSelect.value;
+  const model=(agentModelSelect?.value==='__custom__'?(agentCustomModelInput?.value||''):(agentModelSelect?.value||'')).trim();
+  const fd=new FormData();
+  fd.append('csrf_token',CSRF);
+  fd.append('provider',prov);
+  fd.append('model',model);
+  fd.append('base_url',(agentBaseUrlInput?.value||'').trim());
+  if(clearKey)fd.append('api_key','__CLEAR__');
+  else if(agentApiKeyInput&&agentApiKeyInput.value.trim()!=='')fd.append('api_key',agentApiKeyInput.value.trim());
+  if(agentSaveConfigBtn)agentSaveConfigBtn.disabled=true;
+  try{
+    const r=await fetch('?x=agent_config_save',{method:'POST',body:fd,cache:'no-store',credentials:'same-origin'});
+    const d=await r.json();
+    if(d.provider_settings)agentApplyProviderSettings(d.provider_settings,true);
+    if(agentClearState)agentClearState.textContent=clearKey?'تم مسح مفتاح API.':'✓ تم حفظ وتفعيل الإعدادات بنجاح.';
+  }catch(e){
+    if(agentClearState)agentClearState.textContent='تعذر حفظ الإعدادات.';
+  }finally{
+    if(agentSaveConfigBtn)agentSaveConfigBtn.disabled=false;
+  }
+}
+agentSaveConfigBtn?.addEventListener('click',()=>void agentSaveProviderConfig(false));
+agentClearKeyBtn?.addEventListener('click',()=>void agentSaveProviderConfig(true));
+agentFetchModelsBtn?.addEventListener('click',async()=>{
+  if(!agentProviderSelect)return;
+  const prov=agentProviderSelect.value;
+  const fd=new FormData();
+  fd.append('csrf_token',CSRF);
+  fd.append('provider',prov);
+  fd.append('base_url',(agentBaseUrlInput?.value||'').trim());
+  if(agentApiKeyInput&&agentApiKeyInput.value.trim()!=='')fd.append('api_key',agentApiKeyInput.value.trim());
+  agentFetchModelsBtn.disabled=true;
+  const origText=agentFetchModelsBtn.textContent;
+  agentFetchModelsBtn.textContent='جاري الجلب...';
+  try{
+    const r=await fetch('?x=agent_models',{method:'POST',body:fd,cache:'no-store',credentials:'same-origin'});
+    const d=await r.json();
+    if(Array.isArray(d.models)&&d.models.length){
+      const curModel=(agentModelSelect?.value==='__custom__'?(agentCustomModelInput?.value||''):(agentModelSelect?.value||'')).trim();
+      agentPopulateModelSelect(prov,curModel||d.models[0].id,d.models);
+    }
+    if(agentClearState)agentClearState.textContent=d.ok?('✓ تم جلب '+((d.models||[]).length)+' نموذج بنجاح.'):('تنبيه: '+(d.error||'تعذر جلب النماذج'));
+  }catch(e){
+    if(agentClearState)agentClearState.textContent='تعذر الاتصال لجلب النماذج.';
+  }finally{
+    agentFetchModelsBtn.disabled=false;
+    agentFetchModelsBtn.textContent=origText;
+  }
+});
+async function agentCopyRawText(text){
+  const str=String(text||'');
+  if(!str)return false;
+  try{
+    if(navigator.clipboard&&window.isSecureContext){
+      await navigator.clipboard.writeText(str);
+      return true;
+    }
+  }catch(e){}
+  try{
+    const area=document.createElement('textarea');
+    area.value=str;area.style.position='fixed';area.style.opacity='0';area.style.left='-9999px';
+    document.body.appendChild(area);area.focus();area.select();
+    const ok=document.execCommand('copy');
+    area.remove();
+    return !!ok;
+  }catch(e){return false;}
+}
+async function agentRenderManualBridge(data,autoCopy=true){
+  agentRemoveWelcome();
+  agentMessages?.querySelectorAll('.agent-manual-card').forEach(n=>n.remove());
+  const promptText=String(data?.manual_prompt||'');
+  const isResultStep=data?.manual_step==='action_result';
+  let copied=false;
+  if(autoCopy&&promptText)copied=await agentCopyRawText(promptText);
+  const card=document.createElement('div');
+  card.className='agent-manual-card';
+  card.innerHTML=
+    '<div class="agent-manual-head">'
+      +'<span class="agent-manual-badge" data-manual-status></span>'
+      +'<div class="agent-manual-tools">'
+        +'<button type="button" class="agent-manual-btn" data-manual-copy>📋 نسخ البرومبت (Copy Prompt)</button>'
+        +'<button type="button" class="agent-manual-btn" data-manual-toggle-preview>👁 عرض البرومبت</button>'
+      +'</div>'
+    +'</div>'
+    +'<p class="agent-manual-hint"></p>'
+    +'<pre class="agent-manual-prompt-preview" hidden></pre>'
+    +'<textarea class="agent-manual-reply-input" rows="4" placeholder="اذهب لأي ذكاء اصطناعي (DeepSeek, ChatGPT, Claude, Gemini...) وأرسل البرومبت المنسوخ، ثم انسخ رد الذكاء الاصطناعي وألصقه هنا..."></textarea>'
+    +'<div class="agent-manual-foot">'
+      +'<button type="button" class="agent-manual-btn" data-manual-paste>📥 لصق من الحافظة (Paste)</button>'
+      +'<button type="button" class="agent-manual-btn primary" data-manual-submit>▶ إرسال وتطبيق رد الذكاء الاصطناعي (Apply Reply)</button>'
+    +'</div>';
+  const statusEl=card.querySelector('[data-manual-status]');
+  const hintEl=card.querySelector('.agent-manual-hint');
+  const previewEl=card.querySelector('.agent-manual-prompt-preview');
+  const replyInput=card.querySelector('.agent-manual-reply-input');
+  const copyBtn=card.querySelector('[data-manual-copy]');
+  const toggleBtn=card.querySelector('[data-manual-toggle-preview]');
+  const pasteBtn=card.querySelector('[data-manual-paste]');
+  const submitBtn=card.querySelector('[data-manual-submit]');
+  statusEl.textContent=copied
+    ?(isResultStep?'✓ تم نسخ نتيجة تنفيذ الأمر تلقائياً إلى الحافظة!':'✓ تم نسخ البرومبت الكامل (مع System Prompt) تلقائياً إلى الحافظة!')
+    :(isResultStep?'⚡ نتيجة الأمر جاهزة للنسخ':'⚡ البرومبت الكامل جاهز للنسخ');
+  hintEl.textContent=isResultStep
+    ?'تم تنفيذ الأمر على السيرفر وتجهيز النتيجة مع السستم برومبت في حافظتك. ألصقها في الذكاء الاصطناعي ثم ضع رده التالي في الخانة أدناه:'
+    :'تم تجهيز رسالتك مع السستم برومبت الكامل وسياق الملفات في حافظتك. أرسلها لأي ذكاء اصطناعي يدوياً ثم ألصق رده في الخانة أدناه:';
+  previewEl.textContent=promptText;
+  copyBtn.addEventListener('click',async()=>{
+    const ok=await agentCopyRawText(promptText);
+    statusEl.textContent=ok?'✓ تم نسخ البرومبت إلى الحافظة بنجاح!':'تعذر النسخ التلقائي — افتح عرض البرومبت وانسخه يدوياً';
+    copyBtn.textContent=ok?'✓ تم النسخ!':'📋 نسخ البرومبت (Copy Prompt)';
+    setTimeout(()=>{copyBtn.textContent='📋 نسخ البرومبت (Copy Prompt)';},1400);
+  });
+  toggleBtn.addEventListener('click',()=>{
+    previewEl.hidden=!previewEl.hidden;
+    toggleBtn.textContent=previewEl.hidden?'👁 عرض البرومبت':'🙈 إخفاء البرومبت';
+  });
+  pasteBtn.addEventListener('click',async()=>{
+    try{
+      if(navigator.clipboard&&navigator.clipboard.readText){
+        const clip=await navigator.clipboard.readText();
+        if(clip){replyInput.value=clip;replyInput.focus();return;}
+      }
+    }catch(e){}
+    replyInput.focus();
+  });
+  submitBtn.addEventListener('click',()=>{
+    const val=replyInput.value.trim();
+    if(!val){replyInput.focus();return;}
+    void agentSubmitManualReply(val,card);
+  });
+  agentMessages.appendChild(card);
+  agentScroll();
+  setTimeout(()=>replyInput?.focus(),120);
+}
+async function agentSubmitManualReply(replyText,cardNode){
+  if(agentBusy)return;
+  if(cardNode)cardNode.remove();
+  agentSetBusy(true);
+  const fd=agentThreadData(new FormData());
+  fd.append('csrf_token',CSRF);
+  fd.append('reply',replyText);
+  await agentRunStep('?x=agent_manual_reply&dir='+encodeURIComponent(CWD),fd);
+}
+async function agentLoadConfig(syncInputs=false){
   try{
     const query=agentThreadId?('&thread_id='+encodeURIComponent(agentThreadId)):'';
     const r=await fetch('?x=agent_config'+query,{cache:'no-store',credentials:'same-origin'});const d=await r.json();
     if(d.configured){
-      agentKeyState.textContent='Connected · Assistant API';agentKeyState.classList.remove('empty');
+      if(d.provider_settings)agentApplyProviderSettings(d.provider_settings,syncInputs||!agentProviderCatalog);
+      else{agentKeyState.textContent='Connected · Assistant API';agentKeyState.classList.remove('empty');}
        agentSetTitle(d.title||'New conversation');
        agentUpdateThreadList(d.threads,d.thread_id||agentThreadId);
        agentApplyChunkLimits(d);
@@ -55237,6 +56024,11 @@ async function agentRunStep(url,fd,options={}){
      if(d.title&&d.title!=='New conversation')agentSetTitle(d.title,shouldAnimateTitle);
      if(d.threads)agentUpdateThreadList(d.threads,d.thread_id||agentThreadId);
      agentApplyChunkLimits(d);
+     if(d.manual_mode){
+       await agentRenderManualBridge(d,true);
+       agentSetBusy(false);
+       return true;
+     }
      if(Array.isArray(d.thinking)&&d.thinking.length)agentAppendMultipartThinking(d.thinking,true);
      if(multipart&&!finalPart){
        if(!d.chunk_ack)throw new Error('The server did not acknowledge multipart part '+options.partIndex+'.');
@@ -55317,7 +56109,8 @@ async function agentSubmit(){
   if(!agentInput||!agentSend)return;
    const text=agentInput.value.trim();if(!text)return;
    if(!agentChunkLimitLoaded)await agentLoadConfig();
-     const chunks=agentSplitMessage(text,agentChunkEncodedLimit,agentNextChunkEncodedLimit),multipart=chunks.length>1,requestId=agentRequestId();
+   agentMessages?.querySelectorAll('.agent-manual-card').forEach(n=>n.remove());
+   const chunks=agentCurrentProvider==='builtin'?agentSplitMessage(text,agentChunkEncodedLimit,agentNextChunkEncodedLimit):[text],multipart=chunks.length>1,requestId=agentRequestId();
    agentLastCompletedAction=null;agentLastCompletedActions=[];
    agentInput.value='';agentInput.style.height='auto';agentAddUser(text);
   agentSetBusy(true);
